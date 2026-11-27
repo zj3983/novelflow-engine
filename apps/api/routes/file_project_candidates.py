@@ -4,8 +4,13 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
+from packages.story_core.candidate_draft import CandidateDraft
+from packages.story_core.candidate_editing import candidate_authority, save_edit
+from packages.story_core.candidate_semantics import proposals_for
 from packages.story_core.file_project_store import FileProjectStore
+from packages.story_core.opening_build.execution import source_fingerprint
 from packages.story_core.persistence.project_locking import project_update_lock
 from packages.story_core.simplified_review import build_simplified_review
 from packages.story_core.review.prose_checks import run_prose_checks, with_prose_annotation_evidence
@@ -70,9 +75,60 @@ def _candidate_list_item_payload(candidate: Any) -> dict[str, Any]:
     return payload
 
 
+def latest_pending_candidate(store: FileProjectStore, project_id: str) -> CandidateDraft | None:
+    accepted_ids = _candidate_project_ids(store, project_id)
+    return next((
+        item for item in reversed(store.candidate_store.list())
+        if item.status == "pending" and item.project_id in accepted_ids
+    ), None)
+
+
+def _candidate_workflow(store: FileProjectStore, candidate: CandidateDraft) -> dict[str, Any]:
+    next_chapter = int(store.persisted_state().get("current_chapter") or 0) + 1
+    pending = candidate.status == "pending"
+    editable = pending and candidate.operation == "generate" and candidate.chapter_number == next_chapter and bool(
+        candidate.submission_payload.get("director_artifact")
+    )
+    binding = candidate.review_binding
+    repair = candidate.quality_report.get("review_repair")
+    recheckable = editable or (pending and (
+        binding.get("kind") == "legacy-review-repair/v1" or (
+            isinstance(repair, dict) and bool(repair.get("edits"))
+        )
+    ))
+    source = source_fingerprint(store) if pending and (editable or binding.get("state") == "checked") else None
+    review_state = binding.get("state", "legacy")
+    if pending and review_state == "checked" and binding.get("source") != source:
+        review_state = "stale"
+    semantic_review = candidate.quality_report.get("candidate_semantic_review") or {}
+    verdicts = {item["change_id"]: item["verdict"] for item in semantic_review.get("decisions", [])}
+    changes = None if candidate.continuity_delta is None else [
+        {**item, "verdict": verdicts.get(item["change_id"])}
+        for item in proposals_for(candidate.continuity_delta)
+    ]
+    return {
+        "revision": candidate_authority(candidate),
+        "source_revision": source,
+        "can_edit": editable,
+        "can_recheck": recheckable,
+        "review_state": review_state,
+        "changes": changes,
+    }
+
+
+class EditCandidateRequest(BaseModel):
+    expected: str
+    expected_source: str
+    body: str
+
+
+class RecheckCandidateRequest(BaseModel):
+    expected: str
+
+
 def _raise_candidate_error(exc: ValueError) -> None:
     detail = str(exc)
-    if detail.startswith(
+    if detail in {"candidate_revision_conflict", "candidate_source_changed", "candidate_review_source_changed"} or detail.startswith(
         (
             "chapter_frozen:",
             "next_volume_required:",
@@ -91,6 +147,7 @@ def register_file_project_candidate_routes(
     assert_mutation_allowed: Callable[[FileProjectStore], None],
     project_payload: Callable[[FileProjectStore], dict[str, Any]],
     story_payload: Callable[[FileProjectStore], dict[str, Any]],
+    start_review_job: Callable[..., dict[str, object]],
 ) -> None:
     @router.get("/file-projects/{project_id}/candidates")
     def list_file_project_candidates(
@@ -124,7 +181,38 @@ def register_file_project_candidate_routes(
         return {
             "schema_version": "file-project-candidate/v1",
             "candidate": _candidate_payload(candidate),
+            "workflow": _candidate_workflow(store, candidate),
         }
+
+    @router.post("/file-projects/{project_id}/candidates/{candidate_id}/edit")
+    def edit_file_project_candidate(
+        project_id: str, candidate_id: str, payload: EditCandidateRequest,
+    ) -> dict[str, Any]:
+        store = store_for(project_id)
+        assert_mutation_allowed(store)
+        try:
+            candidate = save_edit(store, candidate_id, body=payload.body,
+                                  expected=payload.expected, expected_source=payload.expected_source)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            _raise_candidate_error(exc)
+        return {
+            "schema_version": "file-project-candidate/v1",
+            "candidate": _candidate_payload(candidate),
+            "workflow": _candidate_workflow(store, candidate),
+        }
+
+    @router.post("/file-projects/{project_id}/candidates/{candidate_id}/recheck")
+    def recheck_file_project_candidate(
+        project_id: str, candidate_id: str, payload: RecheckCandidateRequest,
+    ) -> dict[str, object]:
+        try:
+            return start_review_job(project_id, candidate_id, expected=payload.expected)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            _raise_candidate_error(exc)
 
     @router.post("/file-projects/{project_id}/candidates/{candidate_id}/discard")
     def discard_file_project_candidate(
@@ -155,14 +243,19 @@ def register_file_project_candidate_routes(
         project_id: str,
         candidate_id: str,
         force: bool = False,
+        expected: str | None = None,
     ) -> dict[str, Any]:
         store = store_for(project_id)
         assert_mutation_allowed(store)
         try:
-            confirmed = store.confirm_candidate(
-                candidate_id,
-                accept_quality_warnings=force,
-            )
+            with project_update_lock(store.root):
+                if expected is not None:
+                    candidate = store.candidate_store.get(candidate_id)
+                    if candidate is None or candidate.project_id not in _candidate_project_ids(store, project_id):
+                        raise FileNotFoundError("candidate_not_found")
+                    if candidate.status == "pending" and candidate_authority(candidate) != expected:
+                        raise ValueError("candidate_revision_conflict")
+                confirmed = store.confirm_candidate(candidate_id, accept_quality_warnings=force)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

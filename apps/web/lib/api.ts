@@ -313,6 +313,7 @@ export type GenerationJobResponse = {
   progress: string;
   steps: GenerationJobStep[];
   chapter_number: number | null;
+  candidate_id?: string | null;
   error: string;
   created_at: string;
   updated_at: string;
@@ -336,6 +337,7 @@ export type CandidateDraft = {
   quality_report: Record<string, unknown>;
   revision_history: Record<string, unknown>[];
   submission_payload?: Record<string, unknown>;
+  review_binding?: { state?: string; parent?: string };
   status: "pending" | "confirmed" | "discarded" | string;
   created_at: string;
   confirmed_at: string;
@@ -1295,9 +1297,17 @@ export type ProjectSummary = {
   current_chapter: number;
   source_path: string;
   storage_source?: "sqlite" | "file";
+  writing_resume?: ProjectWritingResume | null;
   project_lifecycle?: ProjectLifecycle;
   archived_at?: string;
   trashed_at?: string;
+};
+
+export type ProjectWritingResume = {
+  kind: "pending" | "needs_review" | "generating" | "reviewing" | "interrupted" | "failed";
+  chapter_number: number;
+  candidate_id?: string;
+  job_id?: string;
 };
 
 export type ProjectResponse = {
@@ -1318,6 +1328,7 @@ export type ProjectResponse = {
   pipeline_stage?: ProjectPipelineStage;
   active_story_id: string;
   branches: StorySummary[];
+  writing_resume?: ProjectWritingResume | null;
   storage_source?: "sqlite" | "file";
   publishing_assets: PublishingAssets;
   project_lifecycle?: ProjectLifecycle;
@@ -3657,9 +3668,9 @@ export async function startGenerationJob(storyId: string, chapterDirectionId?: s
     ? `${fileProjectPath(storyId)}/generation-jobs`
     : `${apiBase()}/stories/${encodeURIComponent(storyId)}/generation-jobs`;
   const init: RequestInit = { method: "POST" };
-  if (isFileProjectId(storyId) && chapterDirectionId) {
+  if (isFileProjectId(storyId)) {
     init.headers = { "content-type": "application/json" };
-    init.body = JSON.stringify({ chapter_direction_id: chapterDirectionId });
+    init.body = JSON.stringify({ candidate_only: true, chapter_direction_id: chapterDirectionId });
   }
   return (await tryFetchJson(path, init)) as GenerationJobResponse;
 }

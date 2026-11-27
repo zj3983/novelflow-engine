@@ -6753,6 +6753,12 @@ fieldset.ws-outline-grid {
   padding-top: 30px;
 }
 
+.ws-candidate__comparison-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .ws-candidate__actions {
   position: sticky;
   z-index: 10;

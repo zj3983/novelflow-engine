@@ -71,7 +71,7 @@ from apps.api.services.continuous_generation import (
     ContinuousGenerationJobStore,
     ContinuousGenerationRunner,
 )
-from apps.api.routes.file_project_candidates import register_file_project_candidate_routes
+from apps.api.routes.file_project_candidates import latest_pending_candidate, register_file_project_candidate_routes
 from apps.api.routes.file_project_outline import register_file_project_outline_routes
 
 
@@ -1229,6 +1229,7 @@ def _file_generation_job_response(job: dict[str, object]) -> dict[str, object]:
         "status": str(job.get("status", "")),
         "progress": str(job.get("progress", "")),
         "chapter_number": job.get("chapter_number") if isinstance(job.get("chapter_number"), int) else None,
+        "candidate_id": job.get("candidate_id") or None,
         "error": str(job.get("error", "")),
         "steps": _normalise_file_generation_job_steps(job),
         "created_at": str(job.get("created_at", "")),
@@ -1581,12 +1582,15 @@ def _run_file_generation_job(
                     },
                 )
     else:
-        chapter_number = generated.get("chapter_number") if isinstance(generated, dict) else None
-        candidate = generated.get("candidate") if isinstance(generated, dict) else None
+        result = generated if isinstance(generated, dict) else {}
+        chapter_number = result.get("chapter_number")
+        candidate = result if review_candidate_id else result.get("candidate")
         candidate = candidate if isinstance(candidate, dict) else {}
         length_review = (candidate.get("quality_report") or {}).get("length_review") or {}
         if operation == "context_review":
             completion_message = "上下文审稿完成，正文未改动"
+        elif review_candidate_id:
+            completion_message = "候选稿检查完成，待作者处理"
         elif candidate and length_review.get("acceptance_pass") is False:
             completion_message = "字数未达标，候选稿已保留，请修订后提交"
         elif candidate:
@@ -1598,6 +1602,7 @@ def _run_file_generation_job(
             status="completed",
             progress=completion_message,
             chapter_number=chapter_number if isinstance(chapter_number, int) else None,
+            candidate_id=candidate.get("candidate_id"),
             error="",
         )
         with _file_generation_jobs_lock:
@@ -1667,6 +1672,36 @@ def _display_title(project: dict[str, Any], state: dict[str, Any], summary: dict
     return fallback
 
 
+def _writing_resume_payload(
+    store: FileProjectStore, project: dict[str, Any], current_chapter: int,
+) -> dict[str, Any] | None:
+    if (project.get("project_lifecycle") or "active") != "active" or project.get("status") == "completed":
+        return None
+    job = _load_file_generation_job(store)
+    if job and (job.get("candidate_only") or job.get("operation") == "candidate_review"):
+        if job.get("status") in {"queued", "running"} and job.get("executor_session") == _file_generation_session:
+            return {
+                "kind": "reviewing" if job.get("operation") == "candidate_review" else "generating",
+                "chapter_number": job.get("target_chapter") or current_chapter + 1,
+                "job_id": job["job_id"],
+            }
+    candidate = latest_pending_candidate(store, _public_project_id(store))
+    if candidate:
+        return {
+            "kind": "needs_review" if candidate.review_binding.get("state") == "unchecked" else "pending",
+            "chapter_number": candidate.chapter_number,
+            "candidate_id": candidate.candidate_id,
+        }
+    if job and job.get("candidate_only") and job.get("status") in {"queued", "running", "interrupted", "failed"}:
+        if job.get("target_chapter") == current_chapter + 1:
+            return {
+                "kind": "interrupted" if job.get("status") != "failed" else "failed",
+                "chapter_number": current_chapter + 1,
+                "job_id": job["job_id"],
+            }
+    return None
+
+
 def _project_payload(store: FileProjectStore) -> dict[str, Any]:
     project = store.project()
     state = store.persisted_state()
@@ -1714,6 +1749,7 @@ def _project_payload(store: FileProjectStore) -> dict[str, Any]:
             }
         ],
         "storage_source": "file",
+        "writing_resume": _writing_resume_payload(store, project, current_chapter),
         "publishing_assets": store.publishing_assets(),
         "continuation": public_continuation,
         "project_lifecycle": str(project.get("project_lifecycle") or "active"),
@@ -1900,6 +1936,7 @@ def _summary_payload(store: FileProjectStore) -> dict[str, Any]:
         "current_chapter": current_chapter,
         "source_path": str(store.root),
         "storage_source": "file",
+        "writing_resume": _writing_resume_payload(store, project, current_chapter),
         "project_lifecycle": str(project.get("project_lifecycle") or "active"),
         "archived_at": str(project.get("archived_at") or ""),
         "trashed_at": str(project.get("trashed_at") or ""),
@@ -2226,7 +2263,8 @@ def start_candidate_review_job(project_id: str, candidate_id: str, *, expected: 
         if _normal_generation_active_locked(store) or _continuous_generation_active_locked(store):
             raise HTTPException(409, "project_generation_in_progress")
         with project_update_lock(store.root):
-            candidate = _pending(store, candidate_id, expected, refresh_author_inputs=True)
+            candidate = _pending(store, candidate_id, expected, refresh_author_inputs=True,
+                                 allow_legacy_repair=guidance is None)
             if guidance is None:
                 candidate.review_binding = {**candidate.review_binding, "state": "unchecked"}
                 candidate.review_binding.pop("result", None)
@@ -2497,6 +2535,7 @@ def init_file_project_routes() -> APIRouter:
         assert_mutation_allowed=_assert_candidate_mutation_allowed,
         project_payload=_project_payload,
         story_payload=_story_payload,
+        start_review_job=start_candidate_review_job,
     )
 
     @router.post("/book-dissection/reference")

@@ -2,9 +2,68 @@ import { fetchJson, fileProjectPath, isFileProjectId } from "./api-client";
 import type {
   CandidateDraft,
   CandidateListResponse,
+  GenerationJobResponse,
   ProjectResponse,
+  ProjectWritingResume,
   StoryResponse,
 } from "./api";
+
+export type CandidateWorkflow = {
+  revision: string;
+  source_revision: string | null;
+  can_edit: boolean;
+  can_recheck: boolean;
+  review_state: string;
+  changes: Array<{
+    change_id: string;
+    change: Record<string, unknown> & { source_sentence: string };
+    verdict: "supported" | "unsupported" | "uncertain" | null;
+  }> | null;
+};
+
+type CandidateDetail = { candidate: CandidateDraft; workflow: CandidateWorkflow };
+
+export function writingResumeLabel(resume: ProjectWritingResume): string {
+  const label = {
+    generating: "生成中",
+    reviewing: "复查中",
+    pending: "候选稿待确认",
+    needs_review: "候选稿待复查",
+    interrupted: "生成已中断",
+    failed: "生成失败",
+  }[resume.kind];
+  return `第 ${resume.chapter_number} 章${label}`;
+}
+
+export function writingResumeHref(projectId: string, resume: ProjectWritingResume): string {
+  const query = new URLSearchParams({ chapter: String(resume.chapter_number) });
+  if (resume.candidate_id) query.set("candidate", resume.candidate_id);
+  return `/projects/${encodeURIComponent(projectId)}/write?${query}`;
+}
+
+export function fetchFileProjectCandidate(projectId: string, candidateId: string): Promise<CandidateDetail> {
+  return fetchJson(candidatePath(projectId, candidateId), { method: "GET" });
+}
+
+export function saveFileProjectCandidate(
+  projectId: string, candidateId: string, body: string, revision: string, sourceRevision: string,
+): Promise<CandidateDetail> {
+  return fetchJson(`${candidatePath(projectId, candidateId)}/edit`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ body, expected: revision, expected_source: sourceRevision }),
+  });
+}
+
+export function recheckFileProjectCandidate(
+  projectId: string, candidateId: string, revision: string,
+): Promise<GenerationJobResponse> {
+  return fetchJson(`${candidatePath(projectId, candidateId)}/recheck`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ expected: revision }),
+  });
+}
 
 export async function fetchFileProjectCandidates(
   projectId: string,
@@ -19,9 +78,8 @@ export async function discardFileProjectCandidate(
   projectId: string,
   candidateId: string,
 ): Promise<{ candidate: CandidateDraft }> {
-  if (!isFileProjectId(projectId)) throw new Error("candidates_only_support_file_projects");
   return await fetchJson(
-    `${fileProjectPath(projectId)}/candidates/${encodeURIComponent(candidateId)}/discard`,
+    `${candidatePath(projectId, candidateId)}/discard`,
     { method: "POST" },
   );
 }
@@ -30,12 +88,20 @@ export async function confirmFileProjectCandidate(
   projectId: string,
   candidateId: string,
   force = false,
+  revision?: string,
 ): Promise<{ candidate: CandidateDraft; project: ProjectResponse; story: StoryResponse }> {
-  if (!isFileProjectId(projectId)) throw new Error("candidates_only_support_file_projects");
-  const suffix = force ? "?force=true" : "";
+  const query = new URLSearchParams();
+  if (force) query.set("force", "true");
+  if (revision) query.set("expected", revision);
+  const suffix = query.size ? `?${query}` : "";
   return await fetchJson(
-    `${fileProjectPath(projectId)}/candidates/${encodeURIComponent(candidateId)}/confirm${suffix}`,
+    `${candidatePath(projectId, candidateId)}/confirm${suffix}`,
     { method: "POST" },
     900_000,
   );
+}
+
+function candidatePath(projectId: string, candidateId: string): string {
+  if (!isFileProjectId(projectId)) throw new Error("candidates_only_support_file_projects");
+  return `${fileProjectPath(projectId)}/candidates/${encodeURIComponent(candidateId)}`;
 }

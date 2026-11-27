@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import quote
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -15,6 +17,8 @@ from scripts import novel_agent  # noqa: E402
 
 
 DEFAULT_API_BASE = os.environ.get("NOVEL_AUTOGROWTH_API_BASE", novel_agent.DEFAULT_API_BASE)
+DEFAULT_WEB_BASE = os.environ.get("NOVEL_AUTOGROWTH_WEB_BASE", "http://localhost:3000")
+SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
 def _json_text(payload: Any) -> dict[str, Any]:
@@ -36,6 +40,25 @@ def _str_list(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(item) for item in value if str(item).strip()]
     return [str(value)]
+
+
+def _file_project_url(api_base: str, project_id: str) -> str:
+    if not project_id.startswith("file:") or project_id == "file:":
+        raise ValueError("file_project_id_required")
+    return f"{api_base.rstrip('/')}/file-projects/{quote(project_id, safe='')}"
+
+
+def _chapter_url(project_id: str, chapter_number: int, candidate_id: str | None = None) -> str:
+    suffix = f"&candidate={quote(candidate_id, safe='')}" if candidate_id else ""
+    return f"{DEFAULT_WEB_BASE.rstrip('/')}/projects/{quote(project_id, safe='')}/write?chapter={chapter_number}{suffix}"
+
+
+def _start_chapter_candidate(api_base: str, project_id: str) -> dict[str, Any]:
+    return novel_agent._json_request(
+        f"{_file_project_url(api_base, project_id)}/generation-jobs",
+        method="POST",
+        payload={"candidate_only": True},
+    )
 
 
 def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -76,6 +99,45 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
             )
         )
 
+    if name == "get_writing_progress":
+        project_id = str(args["project_id"])
+        project = novel_agent._json_request(_file_project_url(api_base, project_id))
+        current_chapter = project["branches"][0]["current_chapter"]
+        resume = project.get("writing_resume")
+        return _json_text({
+            "project_id": project["project_id"],
+            "title": project["title"],
+            "current_chapter": current_chapter,
+            "writing_resume": resume,
+            "chapter_url": _chapter_url(project_id, resume["chapter_number"], resume.get("candidate_id"))
+            if resume else _chapter_url(project_id, current_chapter + 1),
+        })
+
+    if name == "generate_chapter_candidate":
+        return _json_text(_start_chapter_candidate(api_base, str(args["project_id"])))
+
+    if name == "get_chapter_job":
+        base = _file_project_url(api_base, str(args["project_id"]))
+        job_id = quote(str(args["job_id"]), safe="")
+        return _json_text(novel_agent._json_request(f"{base}/generation-jobs/{job_id}"))
+
+    if name == "get_chapter_candidate":
+        project_id = str(args["project_id"])
+        base = _file_project_url(api_base, project_id)
+        candidate_id = quote(str(args["candidate_id"]), safe="")
+        detail = novel_agent._json_request(f"{base}/candidates/{candidate_id}")
+        candidate = detail["candidate"]
+        return _json_text({
+            "candidate_id": candidate["candidate_id"],
+            "status": candidate["status"],
+            "chapter_number": candidate["chapter_number"],
+            "chapter_title": candidate["chapter_title"],
+            "body": candidate["body"],
+            "review": candidate["quality_report"].get("simplified_review"),
+            "facts": detail["workflow"]["changes"],
+            "chapter_url": _chapter_url(project_id, candidate["chapter_number"], candidate["candidate_id"]),
+        })
+
     if name == "revise_chapter":
         chapter_number = args.get("chapter_number")
         return _json_text(
@@ -108,6 +170,8 @@ def call_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, A
 
     if name == "continue_generation":
         project_id = str(args["project_id"])
+        if project_id.startswith("file:"):
+            return _json_text(_start_chapter_candidate(api_base, project_id))
         context = novel_agent.fetch_context(
             api_base,
             project_id,
@@ -199,6 +263,42 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_writing_progress",
+        "description": "Read a file project's confirmed chapter and its current draft or job. Use the file: project ID shown by the web workbench.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {"project_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "generate_chapter_candidate",
+        "description": "Queue one next-chapter candidate for a file project. Returns a job ID. The author confirms the chapter in the web workbench.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id"],
+            "properties": {"project_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "get_chapter_job",
+        "description": "Read a file project's single-chapter job. A completed draft job includes the candidate ID.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "job_id"],
+            "properties": {"project_id": {"type": "string"}, "job_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "get_chapter_candidate",
+        "description": "Read one candidate's prose, review, proposed facts, and web link. Status records whether the author has confirmed it.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["project_id", "candidate_id"],
+            "properties": {"project_id": {"type": "string"}, "candidate_id": {"type": "string"}},
+        },
+    },
+    {
         "name": "revise_chapter",
         "description": "Revise a chapter with explicit editorial instructions.",
         "inputSchema": {
@@ -236,7 +336,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "continue_generation",
-        "description": "Generate the next chapter and immediately fetch the local/self review report.",
+        "description": "Queue a candidate for a file project. For legacy database projects, generate the next chapter and fetch its review.",
         "inputSchema": {
             "type": "object",
             "required": ["project_id"],
@@ -262,26 +362,29 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _read_message() -> dict[str, Any] | None:
-    headers: dict[str, str] = {}
-    while True:
-        line = sys.stdin.buffer.readline()
-        if not line:
-            return None
-        if line in {b"\r\n", b"\n"}:
-            break
-        key, _, value = line.decode("ascii").partition(":")
-        headers[key.strip().lower()] = value.strip()
-    length = int(headers.get("content-length", "0"))
-    if length <= 0:
+def _read_message() -> tuple[dict[str, Any], bool] | None:
+    stream = sys.stdin.buffer
+    line = stream.readline()
+    while line and not line.strip():
+        line = stream.readline()
+    if not line:
         return None
-    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+    if not line.lower().startswith(b"content-length:"):
+        return json.loads(line), False
+    # Match the framing of older installed clients on the same stdio endpoint.
+    length = int(line.partition(b":")[2])
+    while (header := stream.readline()) and header.strip():
+        pass
+    return json.loads(stream.read(length)), True
 
 
-def _write_message(message: dict[str, Any]) -> None:
+def _write_message(message: dict[str, Any], *, framed: bool) -> None:
     body = json.dumps(message, ensure_ascii=False).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
-    sys.stdout.buffer.write(body)
+    if framed:
+        sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii"))
+        sys.stdout.buffer.write(body)
+    else:
+        sys.stdout.buffer.write(body + b"\n")
     sys.stdout.buffer.flush()
 
 
@@ -297,36 +400,53 @@ def handle_request(message: dict[str, Any]) -> dict[str, Any] | None:
     method = message.get("method")
     request_id = message.get("id")
 
+    if "id" not in message:
+        return None
     if method == "initialize":
+        proposed = (message.get("params") or {}).get("protocolVersion")
         return _success(
             request_id,
             {
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": proposed if proposed in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "novel-autogrowth", "version": "0.1.0"},
             },
         )
-    if method == "notifications/initialized":
-        return None
+    if method == "ping":
+        return _success(request_id, {})
     if method == "tools/list":
         return _success(request_id, {"tools": TOOLS})
     if method == "tools/call":
         params = message.get("params") or {}
         try:
             return _success(request_id, call_tool(str(params.get("name")), params.get("arguments") or {}))
-        except Exception as exc:  # MCP clients expect tool errors as JSON-RPC errors.
+        except HTTPError as exc:
+            try:
+                detail = json.loads(exc.read()).get("detail") or str(exc)
+            except (ValueError, AttributeError):
+                detail = str(exc)
+            return _success(request_id, {**_json_text({"error": detail}), "isError": True})
+        except Exception as exc:
             return _error(request_id, -32000, str(exc))
     return _error(request_id, -32601, f"method_not_found:{method}")
 
 
 def main() -> int:
     while True:
-        message = _read_message()
-        if message is None:
+        try:
+            incoming = _read_message()
+        except (ValueError, UnicodeError):
+            _write_message(_error(None, -32700, "parse_error"), framed=False)
+            continue
+        if incoming is None:
             return 0
+        message, framed = incoming
+        if not isinstance(message, dict):
+            _write_message(_error(None, -32600, "invalid_request"), framed=framed)
+            continue
         response = handle_request(message)
         if response is not None:
-            _write_message(response)
+            _write_message(response, framed=framed)
 
 
 if __name__ == "__main__":

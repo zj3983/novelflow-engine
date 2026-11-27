@@ -6,6 +6,7 @@ import { PageHeader } from "../../../components/ws/PageHeader";
 import { PublishingAssetsCards } from "../../../components/ws/PublishingAssetsCards";
 import { useProjectWorkspace } from "../../../components/ws/ProjectWorkspaceProvider";
 import type { ProjectStatus } from "../../../lib/api";
+import { writingResumeHref, writingResumeLabel } from "../../../lib/project-candidate-api";
 import { isGameWebnovel, mergeCharacters, shortStatus } from "../../../lib/worldDisplay";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -39,6 +40,7 @@ function hasFactText(value: unknown): boolean {
 export default function ProjectOverviewPage() {
   const { project, story, chapterIndex, error, loading: workspaceLoading, encodedProjectId, projectId, refresh } = useProjectWorkspace();
   const currentChapter = story?.current_chapter ?? project?.branches?.[0]?.current_chapter ?? 0;
+  const writingResume = project?.writing_resume;
   const recentBundles = [...chapterIndex].slice(-5).reverse();
   const latest = chapterIndex.at(-1) ?? null;
   const characters = mergeCharacters(project?.character_profiles, story?.characters);
@@ -77,7 +79,11 @@ export default function ProjectOverviewPage() {
             <p className="ws-card__hint">
               第 {currentChapter} 章 · {formatNumber(totalWords)} 字 · {statusLabel(project.status)}
             </p>
-            {openingNextPath && currentChapter === 0 ? (
+            {writingResume ? (
+              <Link href={writingResumeHref(projectId, writingResume)} className="ws-btn ws-btn--primary">
+                {writingResumeLabel(writingResume)}
+              </Link>
+            ) : openingNextPath && currentChapter === 0 ? (
               <Link href={openingNextPath} className="ws-btn ws-btn--primary">
                 继续开书
               </Link>

@@ -1224,6 +1224,27 @@ test("new chapter candidate stays attached to its own chapter", async ({ page })
   await expect(page.getByText(/章节加载失败/)).toHaveCount(0);
 });
 
+test("an explicit candidate link survives a previous completed continuous job", async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, "candidate-after-completed-production");
+  const candidate = pendingCandidate(fixture.projectId, 1, "RESTORED_HISTORICAL_DRAFT");
+  await routeCandidateLifecycle(page, fixture.encodedId, { current: candidate });
+  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/current`, async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+      schema_version: "continuous-generation-job/v1", job_id: "previous-production", project_id: fixture.projectId,
+      story_id: fixture.projectId, status: "completed", phase: "done", requested_count: 2,
+      completed_count: 2, start_chapter: 1, current_chapter: 2, completed_chapters: [1, 2], review_warnings: [],
+      candidate_id: null, stop_requested: false, progress: "上次连续任务已完成", stop_reason: "",
+      error: "", created_at: "", updated_at: "",
+    }) });
+  });
+  const previousJob = page.waitForResponse((response) =>
+    response.url().endsWith("/continuous-generation-jobs/current") && response.ok());
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1&candidate=${candidate.candidate_id}`);
+  await (await previousJob).finished();
+  await expect(page.getByLabel("候选稿")).toContainText("RESTORED_HISTORICAL_DRAFT");
+  await expect(page).toHaveURL(/&candidate=/);
+});
+
 test("length-stopped production opens its retained draft and cannot force submit", async ({ page }) => {
   const fixture = await routeCurrentFileProject(page, "length-stopped-production");
   const candidate = pendingCandidate(fixture.projectId, 2, "稿".repeat(4501));
@@ -4003,6 +4024,9 @@ for (const operation of ["生成下一章", "重新生成本章"] as const) {
     let releasePoll!: () => void;
     const pollGate = new Promise<void>((resolve) => { releasePoll = resolve; });
     await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async (route) => {
+      if (operation === "生成下一章") {
+        expect(route.request().postDataJSON()).toMatchObject({ candidate_only: true });
+      }
       await route.fulfill({
         status: 200,
         contentType: "application/json",

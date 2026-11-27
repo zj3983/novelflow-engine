@@ -5,6 +5,7 @@ import { Check, Copy, Expand, MoreHorizontal } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 
+import { CandidatePanel } from "../../../../components/ws/CandidatePanel";
 import { PageHeader } from "../../../../components/ws/PageHeader";
 import { useProjectWorkspace } from "../../../../components/ws/ProjectWorkspaceProvider";
 import { useChapterDetail } from "../../../../components/ws/useChapterDetail";
@@ -30,11 +31,11 @@ import {
   type CandidateDraft,
   type CodexWritingPacket,
   type GenerationJobStep,
-  type LengthReview,
   type SimplifiedReview as SimplifiedReviewData,
   type VolumeWorkflowResponse,
 } from "../../../../lib/api";
 import { userFacingErrorMessage } from "../../../../lib/user-facing-error";
+import { writingResumeLabel } from "../../../../lib/project-candidate-api";
 
 const PAGE_SIZE = 80;
 const LAST_READ_CHAPTER_STORAGE_PREFIX = "novel-autogrowth.last-read-chapter:";
@@ -59,99 +60,6 @@ function WritingProgressRow({ status, href }: { status: string; href: string }) 
       <strong>工作进度</strong>
       <span className="ws-writing-progress__status" title={status}>{status}</span>
       <Link href={href}>查看完整日志</Link>
-    </section>
-  );
-}
-
-function CandidatePanel({
-  candidate,
-  action,
-  onConfirm,
-  onForceConfirm,
-  onDiscard,
-  previousVersion,
-  onRepair,
-  onContextReview,
-  repairDisabled,
-}: {
-  candidate: CandidateDraft;
-  action: "confirm" | "force-confirm" | "discard" | null;
-  onConfirm: () => void;
-  onForceConfirm: () => void;
-  onDiscard: () => void;
-  previousVersion?: { title?: string; body: string };
-  onRepair?: () => void;
-  onContextReview?: () => void;
-  repairDisabled?: boolean;
-}) {
-  const hasQualityWarnings = candidate.quality_report?.ok === false;
-  const lengthReview = candidate.quality_report?.length_review as LengthReview | undefined;
-  const lengthBlocked = lengthReview?.acceptance_pass === false;
-  const repair = candidate.quality_report?.review_repair as { edits?: Array<{ before: string; after: string; reason: string }> } | undefined;
-  const candidateReview = candidate.quality_report?.simplified_review as SimplifiedReviewData | undefined;
-  const hasReviewAdvice = (candidateReview?.total_issues ?? 0) > 0;
-  const issueCount = candidateReview?.total_issues ?? (Array.isArray(candidate.quality_report?.issues)
-    ? candidate.quality_report.issues.length
-    : 0);
-  return (
-    <section className="ws-candidate" aria-label="候选稿">
-      <header className="ws-candidate__head">
-        <div>
-          <p className="ws-candidate__eyebrow">第 {candidate.chapter_number} 章 · 候选稿</p>
-          <h2>{candidate.chapter_title || `第 ${candidate.chapter_number} 章`}</h2>
-          <p>{chapterCharCount(candidate.body)} 字</p>
-        </div>
-      </header>
-      {onContextReview ? <button className="ws-btn ws-btn--sm" type="button" disabled={repairDisabled || Boolean(action)} onClick={onContextReview}>上下文审稿</button> : null}
-      {hasQualityWarnings || lengthBlocked || hasReviewAdvice ? (
-        <div className="ws-review-strip ws-review-strip--warning" role="status">
-          <span className="ws-review-strip__mark" aria-hidden="true">!</span>
-          <div>
-            <strong>{lengthBlocked ? "字数未达标，修订后才能提交" : issueCount > 0 ? `${issueCount} 条内容提醒` : "有内容需要复核"}</strong>
-            <p>{lengthBlocked
-              ? `当前${chapterCharCount(candidate.body)}字，目标${lengthReview?.min_chars ?? 4200}—${lengthReview?.max_chars ?? 4500}字，硬性范围${lengthReview?.hard_min_chars ?? 3800}—${lengthReview?.hard_max_chars ?? 4500}字。候选稿已保留，不会写入正式章节。`
-              : "建议读完候选稿后，再决定提交或丢弃。"}</p>
-            {onRepair ? <button className="ws-btn ws-btn--sm" type="button" disabled={repairDisabled || Boolean(action)} onClick={onRepair}>按审查精修</button> : null}
-          </div>
-        </div>
-      ) : null}
-      {candidateReview ? <details className="ws-previous-version"><summary>查看候选稿审查</summary><SimplifiedReview report={candidateReview} compact /></details> : null}
-      {repair?.edits?.length ? <details className="ws-previous-version">
-        <summary>查看逐处修改（{repair.edits.length}处）</summary>
-        {repair.edits.map((edit, index) => <div key={index}>
-          <p><strong>原句：</strong>{edit.before}</p>
-          <p><strong>改句：</strong>{edit.after}</p>
-          <p className="ws-card__hint">{edit.reason}</p>
-        </div>)}
-      </details> : null}
-      <AnnotatedChapterBody body={candidate.body} qualityReport={candidate.quality_report} className="ws-reader__body ws-candidate__body" />
-      {previousVersion ? (
-        <details className="ws-previous-version">
-          <summary>查看当前已提交版本</summary>
-          <h3>{previousVersion.title || `第 ${candidate.chapter_number} 章`}</h3>
-          <article className="ws-reader__body">
-            {previousVersion.body.split(/\n{2,}/).map((paragraph, index) => (
-              <p key={index}>{paragraph}</p>
-            ))}
-          </article>
-        </details>
-      ) : null}
-      <footer className="ws-candidate__actions">
-        <p>{previousVersion ? "提交后会用候选稿替换当前版本。" : "确认后，候选稿会成为本章正文。"}</p>
-        <div className="ws-toolbar">
-          <button className="ws-btn ws-btn--sm" type="button" disabled={Boolean(action)} onClick={onDiscard}>
-            {action === "discard" ? "丢弃中..." : "丢弃候选稿"}
-          </button>
-          {hasQualityWarnings && !lengthBlocked ? (
-            <button className="ws-btn ws-btn--sm" type="button" disabled={Boolean(action)} onClick={onForceConfirm}>
-              {action === "force-confirm" ? "提交中..." : "仍然采用"}
-            </button>
-          ) : null}
-          <button className="ws-btn ws-btn--primary" type="button" disabled={Boolean(action) || lengthBlocked} onClick={onConfirm}>
-            {action === "confirm" ? "提交中..." : "确认提交"}
-          </button>
-        </div>
-      </footer>
     </section>
   );
 }
@@ -269,6 +177,7 @@ export default function WritePage() {
   const [regenerateStatus, setRegenerateStatus] = useState<string | null>(null);
   const [generationSteps, setGenerationSteps] = useState<GenerationJobStep[]>([]);
   const [regenerateError, setRegenerateError] = useState<string | null>(null);
+  const [resumingProgress, setResumingProgress] = useState("");
   const [temporaryGuidance, setTemporaryGuidance] = useState("");
   const [nextWritingPacket, setNextWritingPacket] = useState<CodexWritingPacket | null>(null);
   const [volumeWorkflow, setVolumeWorkflow] = useState<VolumeWorkflowResponse | null>(null);
@@ -283,6 +192,7 @@ export default function WritePage() {
   const operationTokenRef = useRef(0);
   const chapterListRef = useRef<HTMLDivElement | null>(null);
   const chapterParam = searchParams?.get("chapter");
+  const candidateParam = searchParams?.get("candidate");
   const [lastReadChapter, setLastReadChapter] = useState<number | null>(null);
   const [chapterPreferenceReady, setChapterPreferenceReady] = useState(false);
 
@@ -398,6 +308,42 @@ export default function WritePage() {
   const generationTargetId = isFileProject ? projectId : story?.story_id;
   const canGenerateNext = Boolean(generationTargetId);
   const nextChapterNumber = (story?.current_chapter ?? 0) + 1;
+  const writingResume = project?.writing_resume;
+  const resumeJobId = writingResume?.chapter_number === requestedChapter
+    && (writingResume.kind === "generating" || writingResume.kind === "reviewing")
+    ? writingResume.job_id
+    : undefined;
+
+  useEffect(() => {
+    if (!resumeJobId || generatingNext || !projectId) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    async function readProgress() {
+      if (!resumeJobId) return;
+      try {
+        const job = await fetchGenerationJob(projectId, resumeJobId);
+        if (cancelled) return;
+        if (job.status === "queued" || job.status === "running") {
+          setResumingProgress(job.progress || "正在处理本章");
+          timer = window.setTimeout(() => void readProgress(), 2000);
+          return;
+        }
+        if (job.status !== "completed") setRegenerateError(job.error || job.progress);
+        setResumingProgress("");
+        await refresh();
+      } catch (err) {
+        if (!cancelled) {
+          setResumingProgress("");
+          setRegenerateError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+    void readProgress();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [projectId, resumeJobId, generatingNext, refresh]);
 
   useEffect(() => {
     let cancelled = false;
@@ -457,7 +403,8 @@ export default function WritePage() {
 
   useEffect(() => {
     let cancelled = false;
-    if (!isFileProject || !projectId || chapterLoading || chapter?.chapter_number === requestedChapter) {
+    if (!isFileProject || !projectId || !requestedChapter || chapterLoading
+      || (!candidateParam && chapter?.chapter_number === requestedChapter)) {
       setPendingCandidate(null);
       return;
     }
@@ -466,11 +413,12 @@ export default function WritePage() {
         if (cancelled) return;
         const pending = response.items
           .filter((item) => item.status === "pending");
+        const selected = pending.find((item) => item.candidate_id === candidateParam);
         const latest = pending
           .filter((item) => item.chapter_number === requestedChapter)
           .sort((left, right) => left.created_at.localeCompare(right.created_at))
           .at(-1) ?? null;
-        setPendingCandidate(latest);
+        setPendingCandidate(selected ?? latest);
       })
       .catch(() => {
         if (!cancelled) setPendingCandidate(null);
@@ -478,7 +426,7 @@ export default function WritePage() {
     return () => {
       cancelled = true;
     };
-  }, [isFileProject, projectId, requestedChapter, refreshVersion, chapterLoading, chapter?.chapter_number]);
+  }, [isFileProject, projectId, requestedChapter, refreshVersion, candidateParam, chapterLoading, chapter?.chapter_number]);
 
   useEffect(() => {
     let cancelled = false;
@@ -517,6 +465,7 @@ export default function WritePage() {
     nextChapterNeedsOutline,
     volumeWorkflowStatus: volumeWorkflow?.status,
     busy: expanding || regenerating || generatingNext,
+    preserveCandidateView: Boolean(candidateParam),
     refresh,
   });
   const nextChapterActionLabel = volumeWorkflow?.status === "volume_missing"
@@ -725,7 +674,7 @@ export default function WritePage() {
         setGenerationSteps(Array.isArray(currentJob.steps) ? currentJob.steps : []);
         setRegenerateStatus(currentJob.progress || currentJob.status);
       }
-      if (currentJob.status === "failed") {
+      if (currentJob.status !== "completed") {
         throw new Error(currentJob.error || "generate_next_failed");
       }
       if (!operationIsActive()) return;
@@ -762,12 +711,12 @@ export default function WritePage() {
     }
   }
 
-  async function handleConfirmCandidate(force = false) {
+  async function handleConfirmCandidate(force = false, revision?: string) {
     if (!pendingCandidate || !isFileProject || candidateAction) return;
     setCandidateAction(force ? "force-confirm" : "confirm");
     setRegenerateError(null);
     try {
-      await confirmFileProjectCandidate(projectId, pendingCandidate.candidate_id, force);
+      await confirmFileProjectCandidate(projectId, pendingCandidate.candidate_id, force, revision);
       setPendingCandidate(null);
       void refresh().catch(() => undefined);
       router.replace(`/projects/${encodedProjectId}/write?chapter=${pendingCandidate.chapter_number}`);
@@ -802,6 +751,26 @@ export default function WritePage() {
     }
   }
 
+  const candidatePanel = pendingCandidate ? (
+    <CandidatePanel
+      key={pendingCandidate.candidate_id}
+      projectId={projectId}
+      candidate={pendingCandidate}
+      bodyChars={chapterCharCount(pendingCandidate.body)}
+      action={candidateAction}
+      error={regenerateError}
+      onSaved={setPendingCandidate}
+      onRefreshed={async () => { await loadPendingCandidate(pendingCandidate.chapter_number); }}
+      onDiscard={() => void handleDiscardCandidate()}
+      onConfirm={(revision) => void handleConfirmCandidate(false, revision)}
+      onForceConfirm={(revision) => void handleConfirmCandidate(true, revision)}
+      onRepair={openReviewRepair}
+      onContextReview={() => void handleContextReview()}
+      repairDisabled={expanding || regenerating || generatingNext || Boolean(resumeJobId) || continuousGeneration.active}
+      previousVersion={chapter ? { title: chapter.chapter_title, body: chapter.body } : undefined}
+    />
+  ) : null;
+
   return (
     <div className="ws-page ws-page--writing">
       <PageHeader
@@ -820,7 +789,7 @@ export default function WritePage() {
         actions={chapter || pendingCandidate ? (
           <div className="ws-writing-head-actions">
             <span className={`ws-writing-state${pendingCandidate ? " ws-writing-state--pending" : ""}`}>
-              {pendingCandidate ? "待确认" : "已确认正文"}
+              {pendingCandidate ? pendingCandidate.review_binding?.state === "unchecked" ? "待重新检查" : "待确认" : "已确认正文"}
             </span>
             {pendingCandidate ? (
               <details className="ws-writing-menu ws-writing-debug">
@@ -843,6 +812,11 @@ export default function WritePage() {
           </div>
         ) : undefined}
       />
+
+      {resumeJobId && resumingProgress ? <WritingProgressRow status={resumingProgress} href={`/projects/${encodedProjectId}/log`} /> : null}
+      {writingResume?.chapter_number === requestedChapter && (writingResume.kind === "interrupted" || writingResume.kind === "failed") ? (
+        <p className="ws-card__hint" role="status">{writingResumeLabel(writingResume)}，可重新开始。</p>
+      ) : null}
 
       {project ? (
         <div className="ws-toolbar" aria-label="本书写法">
@@ -940,19 +914,7 @@ export default function WritePage() {
           </aside>
 
           <article className={`ws-reader${pendingCandidate ? " ws-reader--candidate" : ""}`} id="chapter-reader">
-            {pendingCandidate ? (
-              <CandidatePanel
-                candidate={pendingCandidate}
-                action={candidateAction}
-                onDiscard={() => void handleDiscardCandidate()}
-                onConfirm={() => void handleConfirmCandidate()}
-                onForceConfirm={() => void handleConfirmCandidate(true)}
-                onRepair={openReviewRepair}
-                onContextReview={() => void handleContextReview()}
-                repairDisabled={expanding || regenerating || generatingNext || continuousGeneration.active}
-                previousVersion={chapter ? { title: chapter.chapter_title, body: chapter.body } : undefined}
-              />
-            ) : !chapter && requestedChapter === nextChapterNumber ? (
+            {candidatePanel ?? (!chapter && requestedChapter === nextChapterNumber ? (
               <div className="ws-empty">
                 <p className="ws-empty__title">第 {nextChapterNumber} 章待写</p>
                 <p className="ws-empty__hint">{nextChapterOutline?.title || "按已保存的章节细纲继续写作。"}</p>
@@ -1193,21 +1155,12 @@ export default function WritePage() {
               <div className="ws-empty"><p className="ws-empty__title">正在加载章节...</p></div>
             ) : (
               <div className="ws-empty"><p className="ws-empty__title">没有找到该章节</p></div>
-            )}
+            ))}
           </article>
         </div>
       ) : pendingCandidate ? (
         <article className="ws-reader ws-reader--candidate" id="chapter-reader">
-          <CandidatePanel
-            candidate={pendingCandidate}
-            action={candidateAction}
-            onDiscard={() => void handleDiscardCandidate()}
-            onConfirm={() => void handleConfirmCandidate()}
-            onForceConfirm={() => void handleConfirmCandidate(true)}
-            onRepair={openReviewRepair}
-            onContextReview={() => void handleContextReview()}
-            repairDisabled={expanding || regenerating || generatingNext || continuousGeneration.active}
-          />
+          {candidatePanel}
         </article>
       ) : (
         <div className="ws-empty">
