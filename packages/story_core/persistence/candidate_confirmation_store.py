@@ -225,6 +225,7 @@ class CandidateConfirmationStoreMixin:
                 payload,
                 operation=candidate.operation,
                 accept_quality_warnings=accept_quality_warnings,
+                confirmed_title=candidate.chapter_title,
             )
             # Apply the candidate's continuity delta to the
             # project canon so the next chapter's director

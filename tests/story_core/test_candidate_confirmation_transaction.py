@@ -235,6 +235,33 @@ def _long_body(tag: str) -> str:
     return (f"{tag}章节。" * 800)[:4400]
 
 
+@pytest.mark.parametrize("has_later_chapter", [False, True])
+def test_confirmed_rewrite_uses_candidate_title_and_markdown_metadata(tmp_path, has_later_chapter):
+    from hashlib import sha256
+
+    store = FileProjectStore(tmp_path)
+    original = _seed_candidate(store, chapter_number=1, title="旧章名", body=_long_body("灵脉"))
+    store.confirm_candidate(original.candidate_id)
+    if has_later_chapter:
+        later = _seed_candidate(store, chapter_number=2, title="入山", body=_long_body("入山"))
+        store.confirm_candidate(later.candidate_id)
+    body = _long_body("重开山门")[:2260] + "\r\n\r\n" + _long_body("山门已开")[:2000]
+    rewrite = _seed_candidate(store, chapter_number=1, title="重开山门", body=body, operation="regenerate")
+    store.confirm_candidate(rewrite.candidate_id)
+
+    saved = _read_managed_json(store.story_system_dir / "chapters" / "0001.json")
+    paths = list(store.chapters_dir.glob("0001*.md"))
+    assert paths == [store.root / saved["body_path"]]
+    assert paths[0].name == "0001-重开山门.md"
+    assert saved["chapter_title"] == store.chapter_index()[0]["chapter_title"] == "重开山门"
+    manuscript = body.replace("\r\n", "\n")
+    assert paths[0].read_text(encoding="utf-8") == store.chapter(1)["body"] == manuscript
+    assert "body" not in saved
+    assert saved["body_sha256"] == sha256(manuscript.encode()).hexdigest()
+    assert saved["body_chars"] == store.chapter_index()[0]["body_chars"] == 4260
+    assert store.candidate_store.get(original.candidate_id).body == original.body
+
+
 def _read_managed_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 

@@ -328,6 +328,7 @@ export type GenerationJobHistoryResponse = {
 
 export type CandidateDraft = {
   schema_version?: string;
+  operation?: "generate" | "regenerate";
   candidate_id: string;
   project_id: string;
   chapter_number: number;
@@ -1904,6 +1905,7 @@ export type CodexWritingPacket = {
 
 export type SkillPackModuleSummary = {
   module_id: string;
+  presentation?: { category: string; title: string; description: string } | null;
   title: string;
   description?: string;
   summary?: string;
@@ -2167,6 +2169,15 @@ export async function fetchFileProjectCharacters(projectId: string): Promise<Sto
   return (await tryFetchJson(`${apiBase()}/file-projects/${encodeURIComponent(projectId)}/characters`, {
     method: "GET",
   })) as StoryCharacter[];
+}
+
+type CharacterFileSyncResult = { directory: string; count: number; preserved: string[] };
+
+export async function syncFileProjectCharacterFiles(projectId: string): Promise<CharacterFileSyncResult> {
+  return await tryFetchJson(
+    `${apiBase()}/file-projects/${encodeURIComponent(projectId)}/character-files/sync`,
+    { method: "POST" },
+  ) as CharacterFileSyncResult;
 }
 
 export async function updateFileProjectCharacter(

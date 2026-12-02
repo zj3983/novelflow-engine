@@ -27,6 +27,7 @@ type ProjectWorkspaceContextValue = {
   error: string | null;
   refreshVersion: number;
   refresh: (options?: { invalidateChapter?: boolean }) => Promise<void>;
+  applyConfirmation: (project: ProjectResponse, overview: FileStoryOverview) => void;
 };
 
 const ProjectWorkspaceContext = createContext<ProjectWorkspaceContextValue | null>(null);
@@ -180,6 +181,13 @@ export function ProjectWorkspaceProvider({ projectId, children }: ProjectWorkspa
     }
   }, [productPage]);
 
+  const applyConfirmation = useCallback((nextProject: ProjectResponse, overview: FileStoryOverview) => {
+    refreshToken.current += 1;
+    setProject(nextProject);
+    setStory(overview);
+    setError(null);
+  }, []);
+
   const hasCurrentProject = activeProjectId.current === projectId;
   const currentView = productPage
     ? { project: null, story: null, loading: false, error: null }
@@ -201,8 +209,9 @@ export function ProjectWorkspaceProvider({ projectId, children }: ProjectWorkspa
       error: currentView.error,
       refreshVersion: chapterRefreshVersion,
       refresh,
+      applyConfirmation,
     }),
-    [chapterIndex, chapterRefreshVersion, currentView.error, currentView.loading, currentView.project, currentView.story, projectId, refresh],
+    [applyConfirmation, chapterIndex, chapterRefreshVersion, currentView.error, currentView.loading, currentView.project, currentView.story, projectId, refresh],
   );
 
   return <ProjectWorkspaceContext.Provider value={value}>{children}</ProjectWorkspaceContext.Provider>;

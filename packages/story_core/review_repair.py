@@ -231,9 +231,9 @@ def repair_chapter_review(store: Any, chapter_number: int, *, source_candidate_i
         payload["opening_authority"] = deepcopy(chapter["opening_authority"])
     review = review_repaired_body(revised, quality, list(chapter.get("character_cards") or []))
     if orchestrator is None:
-        from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_plan
+        from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_inputs
         review = apply_contextual_review(review, review_contextual_prose(revised, {
-            "upstream_chapter_plan": chapter_review_plan(store.root, chapter_number),
+            **chapter_review_inputs(store.root, chapter_number),
             "chapter_number": chapter_number, "title": project.get("title"),
             "genre_context": project.get("world_blueprint"), "character_cards": chapter.get("character_cards"),
             "chapter_intent": chapter.get("chapter_intent"),

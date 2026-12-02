@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 
 import pytest
 
@@ -6,6 +7,51 @@ from packages.story_core.agents import pipeline
 from tests.api.test_creation_product_routes import client_for, tree
 from tests.story_core.test_candidate_confirmation_transaction import _write_json
 from tests.story_core.test_generated_candidate_semantics import SemanticReview, generate_candidate
+
+
+def test_home_resumes_actionable_drafts_without_opening_archived_bodies(tmp_path, monkeypatch):
+    from packages.story_core.candidate_draft import CandidateDraft
+    from packages.story_core.file_project_store import FileProjectStore
+
+    books = tmp_path / "books"
+    store = FileProjectStore(books / "resume-test")
+    project = {"project_id": "resume-test", "active_story_id": "file:resume-test", "status": "writing"}
+    state = {"story_id": "resume-test", "current_chapter": 2}
+    _write_json(store.webnovel_dir / "project.json", project)
+    _write_json(store.webnovel_dir / "state.json", state)
+    _write_json(store.story_system_dir / "MASTER_SETTING.json", {"project": project, "state": state})
+    old = CandidateDraft.create(project_id="file:resume-test", chapter_number=1, body="旧稿", operation="regenerate")
+    store.candidate_store.save(old)
+    closed = CandidateDraft.create(project_id="resume-test", chapter_number=2, body="后续章节定稿").confirm()
+    store.candidate_store.save(closed)
+    orphan = CandidateDraft.create(project_id="file:resume-test", chapter_number=2, body="遗留初稿")
+    store.candidate_store.save(orphan)
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_FILE_PROJECTS_DIR", str(books))
+    client = client_for(monkeypatch)
+    opened = []
+    read = Path.read_text
+
+    def observe(path, *args, **kwargs):
+        if path.parent == store.candidate_store.directory and path.suffix == ".json":
+            opened.append(path.name)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    base = "/file-projects/file:resume-test"
+    assert client.get(base).json()["writing_resume"] is None
+    assert client.get("/file-projects").json()[0]["writing_resume"] is None
+    assert opened == []
+
+    rewrite = CandidateDraft.create(project_id="file:resume-test", chapter_number=1, body="正在重写", operation="regenerate")
+    store.candidate_store.save(rewrite)
+    assert client.get(base).json()["writing_resume"]["candidate_id"] == rewrite.candidate_id
+    fresh = CandidateDraft.create(project_id="resume-test", chapter_number=3, body="新的候选")
+    fresh.review_binding = {"state": "checked", "source": "earlier-state"}
+    store.candidate_store.save(fresh)
+    assert client.get(base).json()["writing_resume"] == {
+        "kind": "needs_review", "candidate_id": fresh.candidate_id, "chapter_number": 3,
+    }
+    assert opened == []
 
 
 def test_author_edits_rechecks_and_confirms_the_reviewed_version(tmp_path, monkeypatch):
@@ -79,12 +125,18 @@ def test_author_edits_rechecks_and_confirms_the_reviewed_version(tmp_path, monke
     assert stale.status_code == 409
     assert store.persisted_state()["current_chapter"] == 0
 
-    final = client.post(f"{edited_path}/confirm", params={"expected": reviewed["revision"]})
+    final = client.post(f"{edited_path}/confirm", params={"expected": reviewed["revision"], "compact": True})
     assert final.status_code == 200, final.text
-    assert final.json()["project"]["writing_resume"] is None
+    saved = final.json()
+    assert saved["project"]["writing_resume"] is None
+    assert saved["chapter"]["body"] == body
+    assert saved["overview"]["chapters"][0]["chapter_title"] == saved["chapter"]["chapter_title"]
+    assert "history" not in saved["overview"] and "story" not in saved
     assert store.chapter(1)["body"] == body
     assert store.persisted_state()["current_chapter"] == 1
-    assert client.post(f"{edited_path}/confirm", params={"expected": reviewed["revision"]}).status_code == 200
+    repeated = client.post(f"{edited_path}/confirm", params={"expected": reviewed["revision"]})
+    assert repeated.status_code == 200
+    assert repeated.json()["story"]["history"][0]["body"] == body
     assert store._load_canon_registry().get("char-linzhao").extensions["inventory"] == {
         "银票": {"quantity": 1, "last_chapter": 1},
     }

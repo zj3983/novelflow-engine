@@ -168,7 +168,7 @@ function keepChapterInView(container: HTMLElement, chapterItem: HTMLElement): vo
 export default function WritePage() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { project, story, chapterIndex, error, loading: workspaceLoading, encodedProjectId, projectId, refreshVersion, refresh } = useProjectWorkspace();
+  const { project, story, chapterIndex, error, loading: workspaceLoading, encodedProjectId, projectId, refreshVersion, refresh, applyConfirmation } = useProjectWorkspace();
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(1);
   const [regenerating, setRegenerating] = useState(false);
@@ -224,7 +224,7 @@ export default function WritePage() {
     ? lastReadChapter
     : null;
   const requestedChapter = Number(chapterParam || rememberedChapter || story?.current_chapter || chapterIndex.at(-1)?.chapter_number || 0);
-  const { chapter, loading: chapterLoading, error: chapterError } = useChapterDetail({
+  const { chapter, loading: chapterLoading, error: chapterError, showConfirmedChapter } = useChapterDetail({
     projectId,
     story: story ?? null,
     chapterNumber: requestedChapter,
@@ -273,12 +273,20 @@ export default function WritePage() {
     setTemporaryGuidance("");
   }
 
+  const selectedCandidate = pendingCandidate?.chapter_number === requestedChapter ? pendingCandidate : null;
   const normalizedQuery = query.trim().toLowerCase();
   const filteredBundles = useMemo(() => {
-    const sorted = [...chapterIndex].reverse();
+    const sorted = [...chapterIndex].reverse().map((bundle) => {
+      if (bundle.chapter_number !== selectedCandidate?.chapter_number) return bundle;
+      return {
+        ...bundle,
+        chapter_title: selectedCandidate.chapter_title,
+        body_chars: chapterCharCount(selectedCandidate.body),
+      };
+    });
     if (!normalizedQuery) return sorted;
     return sorted.filter((bundle) => chapterSearchText(bundle).includes(normalizedQuery));
-  }, [chapterIndex, normalizedQuery]);
+  }, [chapterIndex, normalizedQuery, selectedCandidate]);
   const totalPages = Math.max(1, Math.ceil(filteredBundles.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const visibleBundles = filteredBundles.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
@@ -716,10 +724,12 @@ export default function WritePage() {
     setCandidateAction(force ? "force-confirm" : "confirm");
     setRegenerateError(null);
     try {
-      await confirmFileProjectCandidate(projectId, pendingCandidate.candidate_id, force, revision);
+      const confirmed = await confirmFileProjectCandidate(projectId, pendingCandidate.candidate_id, force, revision);
+      if (!mountedRef.current) return;
+      applyConfirmation(confirmed.project, confirmed.overview);
+      showConfirmedChapter(confirmed.chapter);
       setPendingCandidate(null);
-      void refresh().catch(() => undefined);
-      router.replace(`/projects/${encodedProjectId}/write?chapter=${pendingCandidate.chapter_number}`);
+      router.replace(`/projects/${encodedProjectId}/write?chapter=${confirmed.chapter.chapter_number}`);
     } catch (err) {
       setRegenerateError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -871,10 +881,12 @@ export default function WritePage() {
               <div className="ws-chapter-list" ref={chapterListRef}>
                 {visibleBundles.map((bundle) => {
                   const active = bundle.chapter_number === requestedChapter;
+                  const candidateId = active ? selectedCandidate?.candidate_id : undefined;
+                  const chapterPath = `/projects/${encodedProjectId}/write?chapter=${bundle.chapter_number}`;
                   return (
                     <Link
                       key={bundle.chapter_number}
-                      href={`/projects/${encodedProjectId}/write?chapter=${bundle.chapter_number}`}
+                      href={candidateId ? `${chapterPath}&candidate=${encodeURIComponent(candidateId)}` : chapterPath}
                       scroll={false}
                       className={`ws-chapter-list__item${active ? " ws-chapter-list__item--active" : ""}`}
                       aria-current={active ? "page" : undefined}
@@ -882,7 +894,7 @@ export default function WritePage() {
                     >
                       <span>第 {bundle.chapter_number} 章</span>
                       <strong>{bundle.chapter_title || "未命名"}</strong>
-                      <small>{bundle.body_chars} 字</small>
+                      <small>{candidateId ? "候选稿 · " : ""}{bundle.body_chars} 字</small>
                     </Link>
                   );
                 })}

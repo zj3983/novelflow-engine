@@ -176,6 +176,7 @@ class WriterRequest(BaseModel):
     writing_guidance: str = ""
     writing_reference: str = ""
     rewrite_guidance: str = ""
+    revision_source_body: str = ""
     target_chars: dict[str, int] = Field(
         default_factory=default_target_chars
     )

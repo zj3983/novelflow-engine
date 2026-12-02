@@ -1187,7 +1187,7 @@ test("write page does not start prose when volume workflow cannot be read", asyn
 test("confirmed chapter is the default even when older candidates remain", async ({ page }) => {
   const fixture = await routeCurrentFileProject(page, "confirmed-before-old-candidate");
   const oldCandidate = pendingCandidate(fixture.projectId, 1, "OLD_PENDING_CANDIDATE");
-  await routeCandidateLifecycle(page, fixture.encodedId, { current: oldCandidate });
+  await routeCandidateLifecycle(page, fixture, { current: oldCandidate });
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
   await expect(page.getByText("已确认正文", { exact: true })).toBeVisible();
   await expect(page.getByLabel("候选稿")).toHaveCount(0);
@@ -1227,7 +1227,9 @@ test("new chapter candidate stays attached to its own chapter", async ({ page })
 test("an explicit candidate link survives a previous completed continuous job", async ({ page }) => {
   const fixture = await routeCurrentFileProject(page, "candidate-after-completed-production");
   const candidate = pendingCandidate(fixture.projectId, 1, "RESTORED_HISTORICAL_DRAFT");
-  await routeCandidateLifecycle(page, fixture.encodedId, { current: candidate });
+  candidate.chapter_title = "核验铜牌";
+  candidate.operation = "regenerate";
+  await routeCandidateLifecycle(page, fixture, { current: candidate });
   await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/current`, async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
       schema_version: "continuous-generation-job/v1", job_id: "previous-production", project_id: fixture.projectId,
@@ -1242,7 +1244,15 @@ test("an explicit candidate link survives a previous completed continuous job", 
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1&candidate=${candidate.candidate_id}`);
   await (await previousJob).finished();
   await expect(page.getByLabel("候选稿")).toContainText("RESTORED_HISTORICAL_DRAFT");
+  await expect(page.getByLabel("候选稿")).toContainText("目录将使用《核验铜牌》");
   await expect(page).toHaveURL(/&candidate=/);
+
+  const directory = page.getByLabel("章节目录");
+  const draftLink = directory.getByRole("link", { name: /核验铜牌/ });
+  await expect(draftLink).toContainText("候选稿");
+  await expect(draftLink).toHaveAttribute("href", `/projects/${fixture.encodedId}/write?chapter=1&candidate=${candidate.candidate_id}`);
+  await directory.getByPlaceholder("标题、章节号、摘要").fill(candidate.chapter_title);
+  await expect(draftLink).toBeVisible();
 });
 
 test("length-stopped production opens its retained draft and cannot force submit", async ({ page }) => {
@@ -1254,7 +1264,7 @@ test("length-stopped production opens its retained draft and cannot force submit
     length_review: { pass: false, acceptance_pass: false, body_chars: 4501, min_chars: 4200, hard_min_chars: 3800, max_chars: 4500, hard_max_chars: 4500, issues: [], acceptance_issues: [] },
   };
   let confirmations = 0;
-  await routeCandidateLifecycle(page, fixture.encodedId, { current: candidate }, () => { confirmations += 1; });
+  await routeCandidateLifecycle(page, fixture, { current: candidate }, () => { confirmations += 1; });
   await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/current`, async (route) => {
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
       schema_version: "continuous-generation-job/v1", job_id: "length-stopped", project_id: fixture.projectId,
@@ -1280,10 +1290,11 @@ type CandidateRouteState = { current: CandidateDraft | null };
 
 async function routeCandidateLifecycle(
   page: Page,
-  encodedProjectId: string,
+  fixture: Awaited<ReturnType<typeof routeCurrentFileProject>>,
   state: CandidateRouteState,
   onConfirm?: (candidate: CandidateDraft, requestUrl: string) => void,
 ) {
+  const encodedProjectId = fixture.encodedId;
   await page.route(`**/file-projects/${encodedProjectId}/candidates?*`, async (route) => {
     await route.fulfill({
       status: 200,
@@ -1302,7 +1313,12 @@ async function routeCandidateLifecycle(
     await route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: JSON.stringify({ candidate: { ...candidate, status: "confirmed" }, project: {}, story: {} }),
+      body: JSON.stringify({
+        candidate: { ...candidate, status: "confirmed" },
+        project: fixture.project,
+        overview: fixture.overview,
+        chapter: fixture.story.history.find((entry) => entry.chapter_number === candidate.chapter_number),
+      }),
     });
   });
 }
@@ -3412,6 +3428,8 @@ test("character hierarchy respects explicit taxonomy and preserves compact editi
     { name: "核心敌", importance: "core", narrative_function: "long_term_antagonist", character_tier: "protagonist" },
     { name: "新主角", importance: "core", narrative_function: "protagonist" },
     { name: "老导师", character_tier: "mentor" },
+    { name: "王管事", character_tier: "early_antagonist", importance: "supporting", narrative_function: "other" },
+    { name: "萧云舟", role: "major_supporting", importance: "supporting", narrative_function: "other" },
   ].map((entry) => ({ ...entry, profile_status: "ready", profile_completeness: 0.75 }));
   Object.assign(fixture.project, { character_profiles: characters });
   Object.assign(fixture.overview, { characters });
@@ -3422,11 +3440,25 @@ test("character hierarchy respects explicit taxonomy and preserves compact editi
   });
   await page.goto(`/projects/${fixture.encodedId}/characters`);
   const groups = page.locator(".ws-character-group");
-  await expect(groups.locator(".ws-character-group__head h3")).toHaveText(["主角", "核心角色", "重要角色", "配角", "次要角色", "其他角色"]);
-  await expect(groups.locator(".ws-character-group__head span")).toHaveText(["1 人", "1 人", "2 人", "1 人", "1 人", "1 人"]);
+  await expect(groups.locator(".ws-character-group__head h3")).toHaveText(["主角", "反派", "重要配角", "配角", "次要角色", "待分类"]);
+  await expect(groups.locator(".ws-character-group__head span")).toHaveText(["1 人", "3 人", "2 人", "1 人", "1 人", "1 人"]);
   await expect(groups.nth(0).getByRole("heading", { name: "新主角", exact: true })).toBeVisible();
   await expect(groups.nth(1).getByRole("heading", { name: "核心敌", exact: true })).toBeVisible();
   await expect(groups.nth(1)).not.toContainText("新主角");
+  await expect(groups.nth(1)).toContainText("前期反派");
+  await expect(groups.nth(2)).toContainText("萧云舟");
+  const folders = page.getByRole("navigation", { name: "人物卡文件夹" });
+  await folders.getByRole("link", { name: /反派/ }).click();
+  await expect(groups).toHaveCount(1);
+  await expect(groups.getByRole("heading", { name: "阶段敌", exact: true })).toBeVisible();
+  await page.reload();
+  await expect(folders.getByRole("link", { name: /反派/ })).toHaveAttribute("aria-current", "page");
+  await expect(groups.locator(".ws-character-card")).toHaveCount(3);
+  await page.getByLabel("搜索人物").fill("新主角");
+  await expect(page.getByText("当前筛选没有匹配的角色卡。")).toBeVisible();
+  await page.getByLabel("搜索人物").fill("");
+  await folders.getByRole("link", { name: /全部人物/ }).click();
+  await expect(groups).toHaveCount(6);
   const minor = groups.nth(4);
   await expect(minor).toContainText("已就绪 · 完整度 75%");
   await expect(groups).not.toContainText(["protagonist", "long_term_antagonist", "stage_antagonist", "supporting", "ready", "unknown_function"]);
@@ -3541,7 +3573,7 @@ for (const generationCase of [
     const calls: string[] = [];
     const fixture = await routeCurrentFileProject(page, `generated-chapter-${generationCase.expectedChapter}`, { calls });
     const candidateState: CandidateRouteState = { current: null };
-    await routeCandidateLifecycle(page, fixture.encodedId, candidateState);
+    await routeCandidateLifecycle(page, fixture, candidateState);
     await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async (route) => {
       const chapterNumber = generationCase.expectedChapter;
       const generated = {
@@ -3620,7 +3652,7 @@ test(`contextual prose review refreshes ${source} findings without changing pros
   Object.assign(fixture.story.history[0], { body, quality_report: initial });
   const candidateState: CandidateRouteState = { current: source === "candidate" ? pendingCandidate(fixture.projectId, chapterNumber, body) : null };
   if (candidateState.current) candidateState.current.quality_report = initial;
-  await routeCandidateLifecycle(page, fixture.encodedId, candidateState);
+  await routeCandidateLifecycle(page, fixture, candidateState);
   const requests: unknown[] = [];
   await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async route => {
     requests.push(route.request().postDataJSON());
@@ -3656,7 +3688,7 @@ test(`AI flavor review distinguishes execution from zero findings: ${executed}`,
     categories: { hard: { label: "硬伤", count: 0 }, dialogue: { label: "对话", count: 0 }, ai_flavor: { label: "AI味", count: 0 }, prose: { label: "正文", count: 0 } },
     diagnostics: { ai_flavor_check_executed: executed },
   } };
-  await routeCandidateLifecycle(page, fixture.encodedId, { current: candidate });
+  await routeCandidateLifecycle(page, fixture, { current: candidate });
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=2`);
   await page.getByRole("region", { name: "候选稿", exact: true }).getByText("查看候选稿审查", { exact: true }).click();
   const review = page.getByLabel("候选稿").getByTestId("simplified-review");
@@ -3688,7 +3720,7 @@ test(`all review findings mark every exact occurrence in ${annotationSource} pro
     state.current = pendingCandidate(fixture.projectId, chapterNumber, body);
     state.current.quality_report = quality;
   }
-  await routeCandidateLifecycle(page, fixture.encodedId, state);
+  await routeCandidateLifecycle(page, fixture, state);
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=${chapterNumber}`);
   if (annotationSource === "candidate") await expect(page.getByRole("region", { name: "候选稿", exact: true })).toBeVisible();
   const panel = page.getByRole("region", { name: "正文问题标注" });
@@ -3729,7 +3761,7 @@ test(`review annotations locate issues in ${annotationSource} prose without chan
     state.current = pendingCandidate(fixture.projectId, chapterNumber, body);
     state.current.quality_report = quality;
   }
-  await routeCandidateLifecycle(page, fixture.encodedId, state);
+  await routeCandidateLifecycle(page, fixture, state);
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=${chapterNumber}`);
   if (annotationSource === "candidate") await expect(page.getByRole("region", { name: "候选稿", exact: true })).toBeVisible();
   const panel = page.getByRole("region", { name: "正文问题标注" });
@@ -3778,7 +3810,7 @@ test(`review repair creates a precise candidate from ${repairSource} and keeps t
     state.current = pendingCandidate(fixture.projectId, chapterNumber, original);
     state.current.quality_report = fixture.story.history[0].quality_report;
   }
-  await routeCandidateLifecycle(page, fixture.encodedId, state);
+  await routeCandidateLifecycle(page, fixture, state);
   let payload: Record<string, unknown> | null = null;
   await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async route => {
     payload = route.request().postDataJSON();
@@ -3808,16 +3840,19 @@ test(`review repair creates a precise candidate from ${repairSource} and keeps t
 
 test("write page can regenerate the current file-project chapter", async ({ page }) => {
   const calls: string[] = [];
-  const detailDelays: Record<number, number> = {};
-  const fixture = await routeCurrentFileProject(page, "regenerate-chapter", { calls, detailDelays });
+  const fixture = await routeCurrentFileProject(page, "regenerate-chapter", { calls });
   const candidateState: CandidateRouteState = { current: null };
-  await routeCandidateLifecycle(page, fixture.encodedId, candidateState);
+  await routeCandidateLifecycle(page, fixture, candidateState, (candidate, url) => {
+    expect(new URL(url).searchParams.get("compact")).toBe("true");
+    Object.assign(fixture.story.history[0], { chapter_title: candidate.chapter_title, body: candidate.body });
+    Object.assign(fixture.overview.chapters[0], { chapter_title: candidate.chapter_title, body_chars: candidate.body.replace(/\s+/g, "").length });
+  });
   let regenerationPayload: Record<string, unknown> | null = null;
   await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async (route) => {
     regenerationPayload = route.request().postDataJSON() as Record<string, unknown>;
-    fixture.story.history[0].body = "REGENERATED_CHAPTER: 商会规则和主角动机已经补全。";
-    candidateState.current = pendingCandidate(fixture.projectId, 1, fixture.story.history[0].body);
-    detailDelays[1] = 600;
+    candidateState.current = pendingCandidate(fixture.projectId, 1, "REGENERATED_CHAPTER: 商会规则和主角动机已经补全。");
+    candidateState.current.operation = "regenerate";
+    candidateState.current.chapter_title = "重验铜牌";
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -4008,12 +4043,17 @@ test("write page can regenerate the current file-project chapter", async ({ page
   await expect(page.locator(".ws-previous-version .ws-reader__body")).toContainText("商会印记的旧铜牌");
   await expect(page.getByLabel("候选稿")).toContainText("REGENERATED_CHAPTER");
   await page.getByRole("button", { name: "确认提交" }).click();
-  await expect(page.locator("div.ws-reader__body")).toContainText("REGENERATED_CHAPTER");
+  await expect(page.getByText("已确认正文", { exact: true })).toBeVisible();
+  expect(await page.locator('[data-chapter-number="1"] strong').innerText()).toBe("重验铜牌");
+  expect(await page.locator("div.ws-reader__body").innerText()).toContain("REGENERATED_CHAPTER");
   await page.getByText("下一章与创作工具", { exact: true }).click();
   await expect(page.getByRole("textbox", { name: "本次重写要求" })).toHaveValue("");
-  expect(calls.filter((path) => path.endsWith("/overview"))).toHaveLength(2);
+  expect(calls.filter((path) => path.endsWith("/overview"))).toHaveLength(1);
   expect(calls.some((path) => /^\/file-stories\/[^/]+$/.test(path))).toBe(false);
-  expect(calls.filter((path) => path.endsWith("/chapters/1"))).toHaveLength(2);
+  expect(calls.filter((path) => path.endsWith("/chapters/1"))).toHaveLength(1);
+  await page.reload();
+  await expect(page.locator('[data-chapter-number="1"] strong')).toHaveText("重验铜牌");
+  await expect(page.locator("div.ws-reader__body")).toContainText("REGENERATED_CHAPTER");
 });
 
 for (const operation of ["生成下一章", "重新生成本章"] as const) {

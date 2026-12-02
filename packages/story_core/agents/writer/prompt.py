@@ -399,6 +399,8 @@ def build_writer_prompt(request: WriterRequest) -> str:
         sections.append(
             "## 本次写作指导（优先执行）\n" + request.rewrite_guidance.strip()
         )
+    if request.revision_source_body:
+        sections.append("待修改的完整正文：\n" + request.revision_source_body)
     sections.append(_render_director_artifact(request))
     contract = _render_outline_contract(request)
     if contract:

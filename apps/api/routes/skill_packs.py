@@ -43,18 +43,8 @@ def _pack_summary(pack) -> dict[str, Any]:
 def _pack_detail(pack) -> dict[str, Any]:
     data = _pack_summary(pack)
     data["root_skill"] = pack.root_content
-    data["modules"] = [
-        {
-            "module_id": module.module_id,
-            "title": module.title,
-            "description": module.description,
-            "summary": module.summary,
-            "purposes": module.purposes,
-            "relative_path": module.relative_path,
-            "content": module.content,
-        }
-        for module in pack.modules
-    ]
+    for summary, module in zip(data["modules"], pack.modules):
+        summary["content"] = module.content
     return data
 
 

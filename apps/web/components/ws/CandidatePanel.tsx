@@ -218,7 +218,9 @@ export function CandidatePanel({
       {workflow ? <CandidateFacts workflow={workflow} /> : null}
       {editError || error ? <p className="ws-error" role="alert">{editError || userFacingErrorMessage(error || "")}</p> : null}
       <footer className="ws-candidate__actions">
-        <p>{previousVersion ? "提交后会用候选稿替换当前版本。" : "确认后，候选稿会成为本章正文。"}</p>
+        <p>{candidate.operation === "regenerate" && candidate.chapter_title
+          ? `确认后，目录将使用《${candidate.chapter_title}》，正文将采用这份重写稿。`
+          : previousVersion ? "提交后会用候选稿替换当前版本。" : "确认后，候选稿会成为本章正文。"}</p>
         <div className="ws-toolbar">
           <button className="ws-btn ws-btn--sm" type="button" disabled={busy || editedBody !== null} onClick={onDiscard}>
             {action === "discard" ? "丢弃中..." : "丢弃候选稿"}

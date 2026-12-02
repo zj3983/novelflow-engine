@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 
+def normalize_markdown_body(body: str) -> str:
+    """Use the same logical newlines as Markdown hydration on every platform."""
+    return body.replace("\r\n", "\n").replace("\r", "\n")
+
+
 class ChapterStore:
     def __init__(self, root: str | Path):
         self.root = Path(root).resolve()

@@ -17,6 +17,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Path as ApiPath, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from apps.api.character_files import sync_character_files
 from packages.story_core.book_dissection import diagnose_project_chapter, dissect_reference_text
 from packages.story_core.file_project_creation import FileProjectCreateSpec, create_file_project
 from packages.story_core.generation_progress import generation_progress
@@ -72,6 +73,7 @@ from apps.api.services.continuous_generation import (
     ContinuousGenerationRunner,
 )
 from apps.api.routes.file_project_candidates import latest_pending_candidate, register_file_project_candidate_routes
+from packages.story_core.opening_build.execution import source_fingerprint
 from apps.api.routes.file_project_outline import register_file_project_outline_routes
 
 
@@ -1685,12 +1687,15 @@ def _writing_resume_payload(
                 "chapter_number": job.get("target_chapter") or current_chapter + 1,
                 "job_id": job["job_id"],
             }
-    candidate = latest_pending_candidate(store, _public_project_id(store))
+    candidate = latest_pending_candidate(store, _public_project_id(store), current_chapter)
     if candidate:
+        review_state = candidate["review_state"]
+        if review_state == "checked" and candidate["review_source"] != source_fingerprint(store):
+            review_state = "stale"
         return {
-            "kind": "needs_review" if candidate.review_binding.get("state") == "unchecked" else "pending",
-            "chapter_number": candidate.chapter_number,
-            "candidate_id": candidate.candidate_id,
+            "kind": "needs_review" if review_state in {"unchecked", "stale"} else "pending",
+            "chapter_number": candidate["chapter_number"],
+            "candidate_id": candidate["candidate_id"],
         }
     if job and job.get("candidate_only") and job.get("status") in {"queued", "running", "interrupted", "failed"}:
         if job.get("target_chapter") == current_chapter + 1:
@@ -2535,6 +2540,8 @@ def init_file_project_routes() -> APIRouter:
         assert_mutation_allowed=_assert_candidate_mutation_allowed,
         project_payload=_project_payload,
         story_payload=_story_payload,
+        overview_payload=_story_overview_payload,
+        chapter_payload=_file_chapter_payload,
         start_review_job=start_candidate_review_job,
     )
 
@@ -4553,6 +4560,12 @@ def init_file_project_routes() -> APIRouter:
     def get_file_project_characters(project_id: str) -> list[dict[str, Any]]:
         store = _store_for(project_id)
         return [item for item in store.state().get("characters", []) if isinstance(item, dict)]
+
+    @router.post("/file-projects/{project_id}/character-files/sync")
+    def sync_file_project_character_files(project_id: str) -> dict[str, Any]:
+        store = _store_for(project_id)
+        with project_update_lock(store.root):
+            return sync_character_files(store)
 
     @router.put("/file-projects/{project_id}/characters/{character_name}")
     def update_file_project_character(project_id: str, character_name: str, payload: dict[str, Any]) -> dict[str, Any]:

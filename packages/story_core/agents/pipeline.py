@@ -1012,10 +1012,10 @@ def run_writer(
     automatic_revision: list[dict[str, Any]] = []
     if managed_generation:
         from packages.story_core.automatic_prose_revision import revise_contextually
-        from packages.story_core.contextual_prose_review import chapter_review_plan
+        from packages.story_core.contextual_prose_review import chapter_review_inputs
 
         result, contextual_review, automatic_revision = revise_contextually(agent, request, result, {
-            "upstream_chapter_plan": chapter_review_plan(project_root, chapter_number),
+            **chapter_review_inputs(project_root, chapter_number),
             "chapter_number": chapter_number, "genre": context.genre,
             "character_cards": context.character_cards,
             "director_artifact": director_artifact.model_dump(mode="json"),

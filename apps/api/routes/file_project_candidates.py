@@ -12,6 +12,7 @@ from packages.story_core.candidate_semantics import proposals_for
 from packages.story_core.file_project_store import FileProjectStore
 from packages.story_core.opening_build.execution import source_fingerprint
 from packages.story_core.persistence.project_locking import project_update_lock
+from packages.story_core.persistence.candidate_store import CandidateSummary
 from packages.story_core.simplified_review import build_simplified_review
 from packages.story_core.review.prose_checks import run_prose_checks, with_prose_annotation_evidence
 
@@ -75,12 +76,30 @@ def _candidate_list_item_payload(candidate: Any) -> dict[str, Any]:
     return payload
 
 
-def latest_pending_candidate(store: FileProjectStore, project_id: str) -> CandidateDraft | None:
+def latest_pending_candidate(store: FileProjectStore, project_id: str, current_chapter: int) -> CandidateSummary | None:
     accepted_ids = _candidate_project_ids(store, project_id)
-    return next((
-        item for item in reversed(store.candidate_store.list())
-        if item.status == "pending" and item.project_id in accepted_ids
-    ), None)
+    summaries = [item for item in store.candidate_store.summaries() if item["project_id"] in accepted_ids]
+    confirmed_at: dict[int, str] = {}
+    for item in summaries:
+        if item["status"] == "confirmed":
+            number = item["chapter_number"]
+            confirmed_at[number] = max(confirmed_at.get(number, ""), item["confirmed_at"] or item["created_at"])
+    last_confirmation = max(confirmed_at.values(), default="")
+    for item in sorted(summaries, key=lambda row: row["created_at"], reverse=True):
+        number = item["chapter_number"]
+        if item["status"] != "pending" or (number in confirmed_at and item["created_at"] <= confirmed_at[number]):
+            continue
+        if item["operation"] == "generate" and number == current_chapter + 1:
+            return item
+        # A historical draft predating a later confirmation remains in its
+        # chapter's history; it no longer represents the author's current task.
+        if number > current_chapter or item["created_at"] <= last_confirmation:
+            continue
+        if item["operation"] == "regenerate":
+            return item
+        if item["historical_repair"] and item["review_source"] == source_fingerprint(store):
+            return item
+    return None
 
 
 def _candidate_workflow(store: FileProjectStore, candidate: CandidateDraft) -> dict[str, Any]:
@@ -147,6 +166,8 @@ def register_file_project_candidate_routes(
     assert_mutation_allowed: Callable[[FileProjectStore], None],
     project_payload: Callable[[FileProjectStore], dict[str, Any]],
     story_payload: Callable[[FileProjectStore], dict[str, Any]],
+    overview_payload: Callable[[FileProjectStore], dict[str, Any]],
+    chapter_payload: Callable[[FileProjectStore, int], dict[str, Any]],
     start_review_job: Callable[..., dict[str, object]],
 ) -> None:
     @router.get("/file-projects/{project_id}/candidates")
@@ -244,6 +265,7 @@ def register_file_project_candidate_routes(
         candidate_id: str,
         force: bool = False,
         expected: str | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         store = store_for(project_id)
         assert_mutation_allowed(store)
@@ -260,8 +282,8 @@ def register_file_project_candidate_routes(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             _raise_candidate_error(exc)
-        return {
-            **confirmed,
-            "project": project_payload(store),
-            "story": story_payload(store),
-        }
+        result = {**confirmed, "project": project_payload(store)}
+        if compact:
+            number = confirmed["candidate"]["chapter_number"]
+            return {**result, "overview": overview_payload(store), "chapter": chapter_payload(store, number)}
+        return {**result, "story": story_payload(store)}

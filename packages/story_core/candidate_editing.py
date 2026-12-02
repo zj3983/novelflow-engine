@@ -374,8 +374,9 @@ def revise_with_ai(store, candidate_id: str, *, expected: str, guidance: str,
         # Keep every existing required context field and the full contract.
         context = context.model_copy(update={"rewrite_guidance": (
             context.rewrite_guidance + "\n请按作者要求修改下面的候选，返回完整正文。\n"
-            + guidance + "\n待修改的完整正文：\n" + candidate.body)})
+            + guidance)})
         request = pipeline._build_writer_request(context=context, director_artifact=director)
+        request = request.model_copy(update={"revision_source_body": candidate.body})
     with prompt_template_scope(store.prompt_template_object, store.prompt_template_source), prompt_call_recording(store.prompt_call_log()):
         result = WriterAgent(runtime=writer_runtime or pipeline._default_writer_runtime(store.root)).run(request)
     edited = save_edit(store, candidate_id, body=result.body, expected=expected, expected_source=source)

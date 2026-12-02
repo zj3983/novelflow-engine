@@ -1,4 +1,6 @@
 import type { ReactNode } from "react";
+import Link from "next/link";
+import { Folder, FolderOpen, Folders } from "lucide-react";
 
 import type { DisplayCharacter } from "../../lib/worldDisplay";
 
@@ -15,6 +17,42 @@ export type CharacterGroup = {
   characters: CharacterWorkspaceCharacter[];
   protagonist?: boolean;
 };
+
+export function CharacterFolderBrowser({ groups, activeFolder, basePath, total, children }: {
+  groups: CharacterGroup[];
+  activeFolder: string;
+  basePath: string;
+  total: number;
+  children: ReactNode;
+}) {
+  const entries = [
+    { key: "all", title: "全部人物", count: total },
+    ...groups.map((group) => ({ key: group.key, title: group.title, count: group.characters.length })),
+  ];
+  return (
+    <section className="ws-character-workspace" aria-labelledby="character-workspace-title">
+      <div className="ws-section-head">
+        <h2 className="ws-character-workspace__title" id="character-workspace-title">设定集 / 人物卡</h2>
+      </div>
+      <div className="ws-character-library">
+        <nav className="ws-character-folders" aria-label="人物卡文件夹">
+          {entries.map(({ key, title, count }) => {
+            const Icon = key === "all" ? Folders : key === activeFolder ? FolderOpen : Folder;
+            return (
+              <Link key={key} href={key === "all" ? basePath : `${basePath}?folder=${key}`} scroll={false}
+                aria-current={key === activeFolder ? "page" : undefined}>
+                <Icon size={17} aria-hidden="true" />
+                <span>{title}</span>
+                <span className="ws-character-folders__count">{count}</span>
+              </Link>
+            );
+          })}
+        </nav>
+        <div className="ws-character-library__contents">{children}</div>
+      </div>
+    </section>
+  );
+}
 
 export function CharacterGroupSection({
   group,
@@ -40,6 +78,7 @@ export function CharacterSummaryCard({
   character,
   importanceLabel,
   narrativeLabel,
+  legacyRoleLabel,
   isHero,
   expanded,
   onToggle,
@@ -50,6 +89,7 @@ export function CharacterSummaryCard({
   character: CharacterWorkspaceCharacter;
   importanceLabel: string;
   narrativeLabel: string;
+  legacyRoleLabel?: string;
   isHero?: boolean;
   expanded: boolean;
   onToggle: () => void;
@@ -72,7 +112,7 @@ export function CharacterSummaryCard({
       <div className="ws-character-card__head">
         <div>
           <h2>{character.name}</h2>
-          <p>{importanceLabel} · {isHero ? "主角" : narrativeLabel}</p>
+          <p>{legacyRoleLabel || `${importanceLabel} · ${isHero ? "主角" : narrativeLabel}`}</p>
         </div>
         <div className="ws-character-card__actions">
           <span>{status}{completeness ? ` · ${completeness}` : ""}</span>
