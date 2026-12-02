@@ -203,7 +203,7 @@ for (const operation of ["生成下一章", "重新生成本章"]) {
     await productRoutes(page, { build: () => buildView(), write: (number) => writeView(number ?? 1), post: async (_body, route) => { await gate; await fulfill(route, { redirect: `${projectPath}/write?chapter=99` }); } });
     await page.goto(`${projectPath}/write?chapter=1`);
     await page.getByRole("button", { name: operation }).click();
-    await page.getByRole("link", { name: "开书构建", exact: true }).click();
+    await page.getByRole("link", { name: "开书准备", exact: true }).click();
     await expect(page.getByRole("heading", { name: "准备故事" })).toBeVisible();
     release();
     await page.waitForTimeout(150);

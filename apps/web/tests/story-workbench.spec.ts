@@ -3513,8 +3513,10 @@ test("relationship workspace defaults to protagonist and saves the canonical gra
   await page.goto("/projects/file%3Arelationship-fixture/relationships");
 
   await expect(page.getByRole("heading", { name: "人物关系" })).toBeVisible();
-  await page.getByRole("group", { name: "项目", exact: true }).locator("summary").click();
-  await expect(page.getByRole("link", { name: "项目设置" })).toHaveAttribute(
+  const settingsLink = page.getByRole("navigation", { name: "主导航" })
+    .getByRole("list", { name: "作品管理" })
+    .getByRole("link", { name: "项目设置", exact: true });
+  await expect(settingsLink).toHaveAttribute(
     "href",
     "/projects/file%3Arelationship-fixture/settings",
   );
@@ -4107,7 +4109,7 @@ for (const operation of ["生成下一章", "重新生成本章"] as const) {
     await page.getByRole("button", { name: operation }).click();
     await expect.poll(() => pollStarted, { timeout: 5_000 }).toBe(true);
     const overviewBaseline = calls.filter((path) => path.endsWith("/overview")).length;
-    await page.getByRole("link", { name: "世界观", exact: true }).click();
+    await page.getByRole("link", { name: "世界观设定", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/world$`));
     const completedPollResponse = page.waitForResponse((response) => (
       response.url().endsWith(`/file-projects/${fixture.encodedId}/generation-jobs/job-leave-write`) &&

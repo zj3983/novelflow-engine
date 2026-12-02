@@ -55,43 +55,121 @@ body {
 .ws-nav {
   position: sticky;
   top: 0;
-  min-height: 100vh;
   align-self: start;
-  padding: 24px 16px;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
   border-right: 1px solid var(--ws-line);
-  background: rgba(255, 250, 240, 0.78);
-  backdrop-filter: blur(14px);
+  background: #faf8f2;
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+}
+
+.ws-nav__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--ws-line);
 }
 
 .ws-nav__brand {
-  margin: 0 0 18px;
-  padding: 0 10px 14px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
   color: var(--ws-ink);
-  font-size: 18px;
-  font-weight: 800;
-  border-bottom: 1px solid var(--ws-line);
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ws-nav__brand-mark {
+  display: grid;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  border-radius: 6px;
+  background: var(--ws-accent-soft);
+  color: var(--ws-accent);
+}
+
+.ws-nav__toggle {
+  display: none;
+}
+
+.ws-nav__menu {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 10px 13px 14px;
+}
+
+.ws-nav__group + .ws-nav__group {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(31, 29, 26, 0.1);
+}
+
+.ws-nav__group-title {
+  margin: 0 10px 3px;
+  color: #6b6055;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  letter-spacing: 0.08em;
+}
+
+.ws-nav__group-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .ws-nav__item {
   display: flex;
   align-items: center;
-  min-height: 38px;
-  padding: 9px 10px;
-  border-radius: 8px;
-  color: var(--ws-ink-muted);
+  gap: 9px;
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  color: var(--ws-ink);
   text-decoration: none;
   font-size: 14px;
-  font-weight: 700;
+  line-height: 20px;
+}
+
+.ws-nav__item svg {
+  flex-shrink: 0;
+  color: #6b6055;
+}
+
+.ws-nav__back {
+  margin-bottom: 12px;
+  border: 1px solid var(--ws-line);
+  color: #6b6055;
+  font-size: 13px;
 }
 
 .ws-nav__item:hover {
-  color: var(--ws-ink);
-  background: rgba(255, 255, 255, 0.62);
+  background: rgba(31, 29, 26, 0.055);
 }
 
-.ws-nav__item--active {
+.ws-nav__item[aria-current] {
   color: var(--ws-accent);
   background: var(--ws-accent-soft);
+  box-shadow: inset 3px 0 0 var(--ws-accent);
+  font-weight: 700;
+}
+
+.ws-nav__item[aria-current] svg {
+  color: currentColor;
+}
+
+.ws-nav__item:focus-visible,
+.ws-nav__toggle:focus-visible {
+  outline: 2px solid var(--ws-accent);
+  outline-offset: 2px;
 }
 
 .ws-main {
@@ -3065,20 +3143,53 @@ fieldset.ws-outline-grid {
 
   .ws-nav {
     position: static;
-    min-height: auto;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 12px;
+    height: auto;
     border-right: 0;
     border-bottom: 1px solid var(--ws-line);
   }
 
-  .ws-nav__brand {
-    width: 100%;
-    margin-bottom: 6px;
-    padding: 0;
+  .ws-nav__header {
+    padding: 8px 14px;
     border-bottom: 0;
+  }
+
+  .ws-nav__toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    padding: 0 10px;
+    border: 1px solid var(--ws-line);
+    border-radius: 5px;
+    background: var(--ws-surface-strong);
+    color: var(--ws-ink);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .ws-nav__toggle[aria-expanded="true"] svg {
+    transform: rotate(180deg);
+  }
+
+  .ws-nav__menu {
+    max-height: 66dvh;
+    overscroll-behavior-y: contain;
+    border-top: 1px solid var(--ws-line);
+  }
+
+  .ws-nav__menu[data-open="false"] {
+    display: none;
+  }
+
+  .ws-nav__group-items {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 6px;
+  }
+
+  .ws-nav__item {
+    min-height: 44px;
   }
 
   .ws-page,
@@ -6321,83 +6432,7 @@ fieldset.ws-outline-grid {
   }
 }
 
-/* Chapter writing workspace: a quiet navigation rail and a manuscript-first canvas. */
-.ws-nav {
-  padding: 26px 14px 32px;
-  background: rgba(250, 248, 242, 0.94);
-}
-
-.ws-nav__brand {
-  margin-bottom: 24px;
-  padding: 0 10px 16px;
-  font-size: 16px;
-  letter-spacing: 0.01em;
-}
-
-.ws-nav__group {
-  margin-top: 18px;
-}
-
-.ws-nav__group:first-of-type {
-  margin-top: 0;
-}
-
-.ws-nav__group + .ws-nav__group {
-  padding-top: 14px;
-  border-top: 1px solid rgba(31, 29, 26, 0.08);
-}
-
-.ws-nav__group-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 10px 6px;
-  color: rgba(31, 29, 26, 0.43);
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
-  list-style: none;
-  cursor: pointer;
-}
-
-.ws-nav__group-title::-webkit-details-marker {
-  display: none;
-}
-
-.ws-nav__group-title::marker {
-  content: "";
-}
-
-.ws-nav__group-title::after {
-  width: 6px;
-  height: 6px;
-  border-right: 1px solid currentColor;
-  border-bottom: 1px solid currentColor;
-  content: "";
-  transform: rotate(45deg) translateY(-1px);
-}
-
-.ws-nav__group[open] > .ws-nav__group-title::after {
-  transform: rotate(225deg) translate(-1px, -1px);
-}
-
-.ws-nav__group-items {
-  display: grid;
-}
-
-.ws-nav__item {
-  min-height: 34px;
-  padding: 7px 10px;
-  border-radius: 6px;
-  font-size: 13px;
-  font-weight: 650;
-}
-
-.ws-nav__item--active {
-  background: rgba(155, 63, 43, 0.08);
-  box-shadow: inset 2px 0 0 var(--ws-accent);
-}
-
+/* Chapter writing workspace */
 .ws-page--writing {
   width: min(1580px, calc(100% - 48px));
   padding: 24px clamp(18px, 2.8vw, 48px) 72px;
@@ -7100,30 +7135,6 @@ fieldset.ws-outline-grid {
 }
 
 @media (max-width: 900px) {
-  .ws-nav__group {
-    display: block;
-    width: 100%;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .ws-nav__group + .ws-nav__group {
-    padding-top: 7px;
-    border-top: 1px solid rgba(31, 29, 26, 0.08);
-  }
-
-  .ws-nav__group-title {
-    margin: 0 6px 0 2px;
-    padding: 6px 0;
-  }
-
-  .ws-nav__group-items {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 3px;
-  }
-
   .ws-page--writing {
     padding: 16px 18px 40px;
   }
