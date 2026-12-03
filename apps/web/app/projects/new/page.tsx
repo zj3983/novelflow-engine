@@ -7,13 +7,22 @@ import { PageHeader } from "../../../components/ws/PageHeader";
 import { ContinuationImportWizard } from "../../../components/ContinuationImportWizard";
 import {
   createFileProject,
+  fetchPublicationPlatforms,
+  type PublicationPlatform,
+  type ReaderChannelId,
   fetchNovelTypes as listNovelTypes,
   listSkillPacks,
   type NovelType,
 } from "../../../lib/api";
 import { DEFAULT_NOVEL_TYPE_ID } from "../../../lib/novelTypes";
 
-type CreationMode = "inspiration" | "blank" | "continuation";
+const creationModes = [
+  ["inspiration", "从灵感开书"],
+  ["blank", "建立空白小说"],
+  ["trial", "按现有想法试写"],
+  ["continuation", "续写已有小说"],
+] as const;
+type CreationMode = typeof creationModes[number][0];
 type EnhancementAvailability = "loading" | "available" | "missing" | "incomplete" | "error";
 
 const COMMERCIAL_SHUANGWEN_REQUIRED_MODULE_PURPOSES = {
@@ -26,9 +35,6 @@ const COMMERCIAL_SHUANGWEN_REQUIRED_MODULE_PURPOSES = {
 
 export default function NewProjectPage() {
   const router = useRouter();
-  const inspirationTabRef = useRef<HTMLButtonElement>(null);
-  const blankTabRef = useRef<HTMLButtonElement>(null);
-  const continuationTabRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true);
   const submitRequestIdRef = useRef(0);
   const typeSelectionTouchedRef = useRef(false);
@@ -39,6 +45,13 @@ export default function NewProjectPage() {
   const [typesLoading, setTypesLoading] = useState(true);
   const [typesError, setTypesError] = useState("");
   const [typesLoadVersion, setTypesLoadVersion] = useState(0);
+  const [platformId, setPlatformId] = useState("");
+  const [readerChannelId, setReaderChannelId] = useState<ReaderChannelId | "">("");
+  const [chapterWords, setChapterWords] = useState("");
+  const [platforms, setPlatforms] = useState<PublicationPlatform[]>([]);
+  const [platformsLoading, setPlatformsLoading] = useState(true);
+  const [platformsError, setPlatformsError] = useState(false);
+  const [platformsLoadVersion, setPlatformsLoadVersion] = useState(0);
   const [idea, setIdea] = useState("");
   const [commercialShuangwenEnabled, setCommercialShuangwenEnabled] = useState(false);
   const [commercialShuangwenAvailability, setCommercialShuangwenAvailability] =
@@ -178,15 +191,38 @@ export default function NewProjectPage() {
     };
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    setPlatformsLoading(true);
+    setPlatformsError(false);
+
+    void fetchPublicationPlatforms()
+      .then((options) => {
+        if (!cancelled) setPlatforms(options);
+      })
+      .catch(() => {
+        if (!cancelled) setPlatformsError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setPlatformsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [platformsLoadVersion]);
+
   const selectedNovelType = useMemo(
     () => novelTypes.find((type) => type.id === novelTypeId),
     [novelTypeId, novelTypes],
   );
 
+  const selectedPlatform = platforms.find((platform) => platform.id === platformId);
+  const readerFocus = readerChannelId && selectedPlatform?.reader_focus?.[readerChannelId];
   const canSubmit = useMemo(() => {
     if (typesLoading || typesError || !selectedNovelType) return false;
     if (mode === "continuation") return false;
-    return mode === "blank" ? Boolean(title.trim()) : Boolean(idea.trim());
+    return mode !== "inspiration" ? Boolean(title.trim()) : Boolean(idea.trim());
   }, [idea, mode, selectedNovelType, title, typesError, typesLoading]);
 
   function selectMode(nextMode: CreationMode) {
@@ -194,22 +230,17 @@ export default function NewProjectPage() {
     setError("");
   }
 
-  function focusMode(nextMode: CreationMode) {
-    selectMode(nextMode);
-    const nextTab = nextMode === "inspiration" ? inspirationTabRef : nextMode === "blank" ? blankTabRef : continuationTabRef;
-    nextTab.current?.focus();
-  }
-
   function handleModeKeyDown(event: KeyboardEvent<HTMLButtonElement>, currentMode: CreationMode) {
-    let nextMode: CreationMode | null = null;
-    if (event.key === "Home") nextMode = "inspiration";
-    if (event.key === "End") nextMode = "continuation";
-    if (event.key === "ArrowRight") nextMode = currentMode === "inspiration" ? "blank" : currentMode === "blank" ? "continuation" : "inspiration";
-    if (event.key === "ArrowLeft") nextMode = currentMode === "inspiration" ? "continuation" : currentMode === "blank" ? "inspiration" : "blank";
-    if (!nextMode) return;
-
+    const index = creationModes.findIndex(([key]) => key === currentMode);
+    const count = creationModes.length;
+    const positions: Record<string, number> = {
+      Home: 0, End: count - 1, ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count,
+    };
+    if (!(event.key in positions)) return;
     event.preventDefault();
-    focusMode(nextMode);
+    const [nextMode] = creationModes[positions[event.key]];
+    selectMode(nextMode);
+    document.getElementById(`creation-mode-${nextMode}`)?.focus();
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -225,6 +256,9 @@ export default function NewProjectPage() {
         title: title.trim(),
         novel_type_id: novelTypeId,
         idea: mode === "inspiration" ? idea.trim() : "",
+        ...(selectedPlatform ? { publication_platform_id: selectedPlatform.id } : {}),
+        ...(readerChannelId ? { reader_channel_id: readerChannelId } : {}),
+        ...(chapterWords ? { target_chapter_words: Number(chapterWords) } : {}),
         ...(commercialShuangwenEnabled
           ? { narrative_enhancement_ids: ["commercial-shuangwen"] }
           : {}),
@@ -250,48 +284,15 @@ export default function NewProjectPage() {
 
       <section className="ws-project-create" aria-label="新建小说表单">
         <div className="ws-project-create__tabs" role="tablist" aria-label="创建方式" aria-orientation="horizontal">
-          <button
-            ref={inspirationTabRef}
-            id="creation-mode-inspiration"
-            type="button"
-            role="tab"
-            aria-selected={mode === "inspiration"}
-            aria-controls="creation-form"
-            tabIndex={mode === "inspiration" ? 0 : -1}
-            className={`ws-project-create__tab${mode === "inspiration" ? " is-active" : ""}`}
-            onClick={() => selectMode("inspiration")}
-            onKeyDown={(event) => handleModeKeyDown(event, "inspiration")}
-          >
-            从灵感开书
-          </button>
-          <button
-            ref={blankTabRef}
-            id="creation-mode-blank"
-            type="button"
-            role="tab"
-            aria-selected={mode === "blank"}
-            aria-controls="creation-form"
-            tabIndex={mode === "blank" ? 0 : -1}
-            className={`ws-project-create__tab${mode === "blank" ? " is-active" : ""}`}
-            onClick={() => selectMode("blank")}
-            onKeyDown={(event) => handleModeKeyDown(event, "blank")}
-          >
-            建立空白小说
-          </button>
-          <button
-            ref={continuationTabRef}
-            id="creation-mode-continuation"
-            type="button"
-            role="tab"
-            aria-selected={mode === "continuation"}
-            aria-controls="continuation-import"
-            tabIndex={mode === "continuation" ? 0 : -1}
-            className={`ws-project-create__tab${mode === "continuation" ? " is-active" : ""}`}
-            onClick={() => selectMode("continuation")}
-            onKeyDown={(event) => handleModeKeyDown(event, "continuation")}
-          >
-            续写已有小说
-          </button>
+          {creationModes.map(([key, label]) => (
+            <button key={key} id={`creation-mode-${key}`} type="button" role="tab"
+              aria-selected={mode === key} aria-controls={key === "continuation" ? "continuation-import" : "creation-form"}
+              tabIndex={mode === key ? 0 : -1}
+              className={`ws-project-create__tab${mode === key ? " is-active" : ""}`}
+              onClick={() => selectMode(key)} onKeyDown={(event) => handleModeKeyDown(event, key)}>
+              {label}
+            </button>
+          ))}
         </div>
 
         {mode === "continuation" ? (
@@ -377,15 +378,86 @@ export default function NewProjectPage() {
             </p>
           ) : null}
 
+          <div className="ws-project-create__field">
+            <label htmlFor="publication-platform">目标发表平台</label>
+            <select
+              id="publication-platform"
+              value={platformId}
+              onChange={(event) => setPlatformId(event.target.value)}
+              aria-describedby="publication-platform-hint"
+              disabled={platformsLoading || platformsError}
+            >
+              <option value="">暂未确定</option>
+              {platforms.map((platform) => (
+                <option key={platform.id} value={platform.id}>{platform.name}</option>
+              ))}
+            </select>
+            <small id="publication-platform-hint" aria-live="polite">
+              {platformsLoading ? "正在加载平台…" : selectedPlatform?.description ?? "选个平台，看看同一段情节会怎么写。"}
+            </small>
+            {selectedPlatform?.example ? (
+              <figure className="ws-project-create__platform-example">
+                <figcaption>同一情节试写 · 末班车将停运</figcaption>
+                <blockquote>{selectedPlatform.example}</blockquote>
+              </figure>
+            ) : null}
+            {selectedPlatform?.opening_chapters?.length ? (
+              <details className="ws-project-create__platform-plan">
+                <summary>前三章写作任务</summary>
+                <ol>
+                  {selectedPlatform.opening_chapters.map((focus) => <li key={focus}>{focus}</li>)}
+                </ol>
+              </details>
+            ) : null}
+            {platformsError ? (
+              <div role="alert">
+                <small>平台列表加载失败。</small>{" "}
+                <button type="button" className="ws-btn" onClick={() => setPlatformsLoadVersion((value) => value + 1)}>
+                  重新加载平台
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="ws-project-create__field">
+            <label htmlFor="reader-channel">目标读者频道</label>
+            <select
+              id="reader-channel"
+              value={readerChannelId}
+              onChange={(event) => setReaderChannelId(event.target.value as ReaderChannelId | "")}
+              aria-describedby="reader-channel-hint"
+            >
+              <option value="">暂未确定</option>
+              <option value="male">男频</option>
+              <option value="female">女频</option>
+            </select>
+            <small id="reader-channel-hint" aria-live="polite">
+              {readerFocus || "选定频道后，开篇和写作会聚焦相应的读者期待。"}
+            </small>
+          </div>
+
+          <label className="ws-project-create__field">
+            <span>单章目标字数 <small>选填</small></span>
+            <input
+              type="number"
+              min={500}
+              max={20000}
+              step={1}
+              value={chapterWords}
+              onChange={(event) => setChapterWords(event.target.value)}
+              placeholder="使用默认篇幅"
+            />
+          </label>
+
           <label className="ws-project-create__field">
             <span>
-              小说名 <small>{mode === "blank" ? "必填" : "选填"}</small>
+              小说名 <small>{mode !== "inspiration" ? "必填" : "选填"}</small>
             </span>
             <input
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               maxLength={120}
-              required={mode === "blank"}
+              required={mode !== "inspiration"}
               autoComplete="off"
             />
           </label>
@@ -414,7 +486,7 @@ export default function NewProjectPage() {
 
           <div className="ws-project-create__actions">
             <button className="ws-btn ws-btn--primary" type="submit" disabled={!canSubmit || submitting}>
-              {submitting ? "创建中..." : "创建小说"}
+              {submitting ? "创建中..." : mode === "trial" ? "填写首章设想" : "创建小说"}
             </button>
           </div>
         </form>}

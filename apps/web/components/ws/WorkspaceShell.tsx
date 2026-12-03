@@ -65,10 +65,10 @@ function projectNavGroups(base: string): NavGroup[] {
         },
         { href: `${base}/outline`, label: "故事大纲", icon: ListTree },
         {
-          href: `${base}/setup`,
+          href: `${base}/build`,
           label: "开书准备",
           icon: BookOpenCheck,
-          relatedPaths: [`${base}/build`],
+          relatedPaths: [`${base}/setup`, `${base}/trial`],
         },
       ],
     },

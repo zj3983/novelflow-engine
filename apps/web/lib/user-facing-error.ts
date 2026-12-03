@@ -25,6 +25,8 @@ const ERROR_MESSAGES: Array<[string, string]> = [
   ["invalid_primary_trope_id", "题材套路配置已失效，请重新选择后再生成。"],
   ["combined_outline_validation_failed", "大纲内容校验未通过，请检查题材配置后重新生成。"],
   ["outline_planning_generation_failed", "大纲生成失败，请重试。"],
+  ["opening_requires_unwritten_project", "这本书已有正式章节，请回到章节写作。"],
+  ["opening_build_use_workbench", "这本书已启用完整开书规划，请在开书准备中继续。"],
   ["opening_direction_generation_failed", "开篇方向生成失败，请重试。"],
   ["volume_detail_generation_failed", "本卷细纲生成失败，请重试。"],
   ["volume_detail_continuity_invalid", "本卷细纲前后衔接不完整，请重新生成。"],

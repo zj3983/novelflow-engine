@@ -437,6 +437,10 @@ def _ensure_writer_context(
         update={
             "project_title": canonical.project_title or legacy.project_title,
             "genre": canonical.genre or legacy.genre,
+            "publication_platform_id": project_payload.get(
+                "publication_platform_id", canonical.publication_platform_id
+            ),
+            "reader_channel_id": project_payload.get("reader_channel_id", canonical.reader_channel_id),
             **{field: getattr(voice_context, field) for field in BOOK_WRITING_FIELDS},
             "target_chapter_words": legacy.target_chapter_words or canonical.target_chapter_words,
             "rewrite_guidance": "\n".join(dict.fromkeys(filter(None,
@@ -764,6 +768,8 @@ def _legacy_writer_context(
         director_artifact=director_artifact,
         project_title=project_title,
         genre=genre,
+        publication_platform_id=project_payload.get("publication_platform_id"),
+        reader_channel_id=project_payload.get("reader_channel_id"),
         **book_writing_preferences(project_payload, state),
         rewrite_guidance="\n".join(author_guidance),
         target_chapter_words=project_payload.get("target_chapter_words"),
@@ -1568,6 +1574,8 @@ def _build_writer_request(
         director_artifact=director_artifact,
         project_title=context.project_title,
         genre=context.genre,
+        publication_platform_id=context.publication_platform_id,
+        reader_channel_id=context.reader_channel_id,
         writing_style=context.writing_style,
         writing_guidance=context.writing_guidance,
         writing_reference=context.writing_reference,
@@ -1648,6 +1656,16 @@ def run_modular_pipeline(
         record_fact_extractor_stage,
         record_writer_stage,
     )
+
+    from packages.story_core.file_project_store import FileProjectStore
+    from packages.story_core.longform_lifecycle import author_future_intent
+
+    if (_system_root(project_root).parent / ".webnovel" / "project.json").is_file():
+        store = FileProjectStore(project_root)
+        if chapter_number > int(store.persisted_state().get("current_chapter") or 0):
+            guidance = author_future_intent(store)
+            if guidance:
+                rewrite_guidance = "\n".join(filter(None, (guidance, rewrite_guidance)))
 
     director_context = _ensure_director_context(
         project_root=project_root,

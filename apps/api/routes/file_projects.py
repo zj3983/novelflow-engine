@@ -2029,7 +2029,14 @@ def start_file_generation_job(
                 ValueError(f"chapter_outline_required:{next_chapter}")
             )
         try:
-            store.require_volume_detail_for_prose(next_chapter)
+            from packages.story_core.opening_build.execution import writing_workflow
+            workflow = writing_workflow(store, next_chapter)
+            if workflow.get("trial"):
+                candidate_only = True
+            if workflow["next_action"] == "prepare_opening":
+                raise ValueError(workflow["reason"])
+            if workflow["next_action"] != "generate_prose":
+                store.require_volume_detail_for_prose(next_chapter)
         except ValueError as exc:
             _raise_file_project_error(exc)
     elif (
@@ -2557,6 +2564,11 @@ def init_file_project_routes() -> APIRouter:
         lifecycle: Literal["active", "archived", "trashed"] = "active",
     ) -> list[dict[str, Any]]:
         return [_summary_payload(store) for store in _stores(lifecycle=lifecycle)]
+
+    @router.get("/publication-platforms")
+    def list_publication_platforms():
+        from packages.story_core.publication_platforms import PUBLICATION_PLATFORMS
+        return [platform.option() for platform in PUBLICATION_PLATFORMS.values()]
 
     @router.post("/file-projects", status_code=201)
     def create_new_file_project(payload: FileProjectCreateSpec) -> dict[str, Any]:
@@ -3358,7 +3370,7 @@ def init_file_project_routes() -> APIRouter:
             opening_config.get("execution") and not opening_config.get("pending_extension")
             and materialization_status == "in_use"
             and confirmed_through == opening_config.get("chapter_count")
-            and any(arc.get("start_chapter") == confirmed_through + 1 for arc in published_outline.get("arcs", []))
+            and any(arc["start_chapter"] <= confirmed_through + 1 <= arc["end_chapter"] for arc in published_outline.get("arcs", []))
         )
         return {
             "schema_version": "build-workbench/v1",

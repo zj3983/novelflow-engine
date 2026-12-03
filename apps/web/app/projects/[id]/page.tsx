@@ -49,7 +49,7 @@ export default function ProjectOverviewPage() {
     ? story.total_body_chars
     : chapterIndex.reduce((sum, bundle) => sum + bundle.body_chars, 0);
   const openingNextPath = project?.pipeline_stage === "outlining"
-    ? `/projects/${encodedProjectId}/outline`
+    ? `/projects/${encodedProjectId}/build`
     : project?.pipeline_stage === "world_ready"
       ? `/projects/${encodedProjectId}/world`
       : project?.pipeline_stage === "environment_ready"

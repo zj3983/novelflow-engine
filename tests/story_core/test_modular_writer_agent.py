@@ -692,7 +692,8 @@ def test_writer_prompt_renders_outline_execution_contract() -> None:
     )
 
     prompt = runtime.requests[0].prompt
-    assert "## 上游章节执行合同" in prompt
+    assert prompt.count("## 上游章节执行合同") == 1
+    assert prompt.count("目标状态变化：获得通行令") == 1
     assert "开场承接：接住上章门外脚步" in prompt
     assert "本章收益：拿到通行令" in prompt
     assert "本章代价：暴露行踪" in prompt

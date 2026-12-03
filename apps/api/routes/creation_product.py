@@ -19,7 +19,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from apps.api.routes import file_projects as workbench
-from apps.api.routes.file_project_candidates import _candidate_project_ids
+from apps.api.routes.file_project_candidates import _candidate_project_ids, latest_pending_candidate
 from packages.story_core import product_presentation as product
 from packages.story_core.build_graph.contracts import BuildGraphError
 from packages.story_core.opening_build import execution, runtime
@@ -93,6 +93,35 @@ class Screen:
     def prepare_build(self):
         self.build_job = self.call("get_current_file_project_build_orchestration") or {}
 
+    def volume_review(self, next_chapter):
+        plan = runtime.canonical_plan(self.store).outline
+        upcoming = next(arc for arc in plan.arcs if arc.start_chapter == next_chapter)
+        previous_start = next(arc.start_chapter for arc in plan.arcs if arc.end_chapter == next_chapter - 1)
+        summaries = [item for item in self.store.persisted_state().get("chapter_summaries", [])
+                     if previous_start <= item["chapter_number"] < next_chapter]
+        last_chapter = self.store.snapshot_store.read_json(
+            self.store.story_system_dir / "chapters" / f"{next_chapter - 1:04d}.json", {}
+        )
+        closing = last_chapter.get("chapter_summary") or {}
+        ledger = self.store.foreshadowing_ledger()
+        resolved = list(dict.fromkeys([
+            *(thread for item in [*summaries, closing] for thread in item.get("resolved_threads", []) if thread),
+            *(item.text for item in ledger if item.status == "resolved"
+              and previous_start <= (item.resolved_chapter or 0) < next_chapter),
+        ]))
+        return {
+            "last_chapter": next_chapter - 1,
+            "closing": closing.get("summary") or "",
+            "resolved": resolved,
+            "open_threads": list(dict.fromkeys([
+                *(item.text for item in ledger if item.status in {"open", "reinforced"}),
+                *(thread for thread in closing.get("unresolved_threads", []) if thread and thread not in resolved),
+            ])),
+            "next_title": upcoming.title,
+            "next_goal": upcoming.goal,
+            "next_payoff": upcoming.payoff,
+        }
+
     def build(self, selection=None, *, all_actions=False, action_token=None):
         self.mode = "b"
         graph = self.call("get_file_project_build_graph")
@@ -118,14 +147,23 @@ class Screen:
                 request=workbench.BuildWorkbenchOpeningRequest(expected_graph_revision=revision)), enabled=not running)
 
         if not graph.get("opening_graph"):
-            result["actions"].append(opening_action("activate", "开始准备故事", "activate_file_project_opening_graph"))
+            if not self.store.persisted_state().get("current_chapter"):
+                result["actions"].append(opening_action("activate", "开始准备故事", "activate_file_project_opening_graph"))
+            else:
+                result["actions"].append(self.link("继续章节写作", "/write"))
         else:
             config = runtime.settings(self.store)
             if config.get("sync_pending") or (not config.get("execution") and config.get("source_revision") != runtime.source_revision(self.store)):
                 result["actions"].append(opening_action("sync", "更新创作想法", "sync_file_project_opening_input"))
             if graph.get("opening_next_volume_available"):
-                result["actions"].append(opening_action("next-volume", "规划下一卷", "extend_file_project_next_volume"))
-                result["status"] = product.status("ready", "这一卷已完成，可以规划下一卷。")
+                next_chapter = int(config["execution"]["confirmed_through"]) + 1
+                volume = self.store.volume_workflow_status(next_chapter).get("volume_range")
+                new_volume = volume and volume[0] == next_chapter
+                if new_volume:
+                    result["volume_review"] = self.volume_review(next_chapter)
+                label = "规划下一卷" if new_volume else "补本卷后续章纲"
+                result["actions"].append(opening_action("next-volume", label, "extend_file_project_next_volume"))
+                result["status"] = product.status("ready", f"可从第 {next_chapter} 章继续规划。")
             elif graph.get("opening_planning_pending"):
                 result["notices"].append("正在准备后续章节。完成规划前，暂时不能生成新的正文。")
             elif tasks and completed == len(tasks) and not config.get("execution"):
@@ -142,7 +180,14 @@ class Screen:
                     lambda values, mode=mode: self.call("start_file_project_build_orchestration",
                         request=workbench.BuildWorkbenchOrchestrationRequest(mode=mode)), enabled=not running))
         if tasks and completed == len(tasks) and not running:
-            result["actions"].append(self.link("开始写作", "/write"))
+            target = int(self.store.persisted_state().get("current_chapter") or 0) + 1
+            if execution.writing_workflow(self.store, target)["next_action"] == "generate_prose":
+                pending = latest_pending_candidate(self.store, self.project_id, target - 1)
+                if pending:
+                    suffix = f"/write?chapter={pending['chapter_number']}&candidate={quote(pending['candidate_id'], safe='')}"
+                    result["actions"].append(self.link("查看待审候选稿", suffix))
+                else:
+                    result["actions"].append(self.link("开始写作", "/write"))
         if action_token in self.actions:
             return result
         selected_id = None

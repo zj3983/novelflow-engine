@@ -105,3 +105,27 @@ function candidatePath(projectId: string, candidateId: string): string {
   if (!isFileProjectId(projectId)) throw new Error("candidates_only_support_file_projects");
   return `${fileProjectPath(projectId)}/candidates/${encodeURIComponent(candidateId)}`;
 }
+
+export type OpeningScene = { goal: string; obstacle: string; payoff: string };
+export type FutureIntent = { text: string; source: string; from_chapter: number };
+
+export function fetchOpeningTrial(projectId: string): Promise<OpeningScene> {
+  return fetchJson(`${fileProjectPath(projectId)}/opening-trial`, { method: "GET" });
+}
+
+export function saveOpeningTrial(projectId: string, scene: OpeningScene): Promise<OpeningScene> {
+  return fetchJson(`${fileProjectPath(projectId)}/opening-trial`, {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(scene),
+  });
+}
+
+export function fetchFutureIntent(projectId: string): Promise<FutureIntent> {
+  return fetchJson(`${fileProjectPath(projectId)}/future-intent`, { method: "GET" });
+}
+
+export function saveFutureIntent(projectId: string, text: string, source: string): Promise<FutureIntent> {
+  return fetchJson(`${fileProjectPath(projectId)}/future-intent`, {
+    method: "PUT", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text, expected_source: source }),
+  });
+}

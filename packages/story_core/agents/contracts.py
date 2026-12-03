@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 from packages.story_core.chapter_length_policy import (
     acceptance_chars as default_acceptance_chars,
     target_chars as default_target_chars,
@@ -172,6 +173,8 @@ class WriterRequest(BaseModel):
     # length ranges to keep prose on the hard production target.
     project_title: str = ""
     genre: str = ""
+    publication_platform_id: PublicationPlatformId | None = None
+    reader_channel_id: ReaderChannelId | None = None
     writing_style: str = ""
     writing_guidance: str = ""
     writing_reference: str = ""

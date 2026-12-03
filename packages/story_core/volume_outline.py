@@ -122,6 +122,7 @@ def validate_volume_structure(
     volumes: Sequence[object],
     *,
     core_ending_chapter: int,
+    require_story_nodes: bool = True,
 ) -> list[dict[str, Any]]:
     core_ending = _positive_chapter(
         core_ending_chapter,
@@ -164,6 +165,8 @@ def validate_volume_structure(
         elif end - start + 1 < MIN_VOLUME_CHAPTERS:
             raise ValueError(f"volume_too_short:{volume_id}")
 
+        if not require_story_nodes:
+            continue
         raw_nodes = volume.get("story_nodes", [])
         if not isinstance(raw_nodes, list) or not raw_nodes:
             raise ValueError(f"story_nodes_missing:{volume_id}")

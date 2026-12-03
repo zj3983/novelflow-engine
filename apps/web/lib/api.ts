@@ -1338,8 +1338,25 @@ export type ProjectResponse = {
   continuation?: { start_after_chapter: number } | null;
 };
 
+export type ReaderChannelId = "male" | "female";
+export type PublicationPlatform = {
+  id: string;
+  name: string;
+  description: string;
+  example: string;
+  reader_focus?: Record<ReaderChannelId, string>;
+  opening_chapters?: string[];
+};
+
+export async function fetchPublicationPlatforms(): Promise<PublicationPlatform[]> {
+  return await tryFetchJson(`${apiBase()}/publication-platforms`, { method: "GET" });
+}
+
 export type NewFileProjectRequest = {
-  mode: "blank" | "inspiration";
+  publication_platform_id?: string;
+  reader_channel_id?: ReaderChannelId;
+  target_chapter_words?: number;
+  mode: "blank" | "inspiration" | "trial";
   title: string;
   novel_type_id: string;
   idea: string;
@@ -1656,7 +1673,10 @@ export type VolumeWorkflowResponse = {
     | "review_ending"
     | "design_next_volume"
     | "generate_volume_detail"
+    | "prepare_opening"
     | "generate_prose";
+  planning_page?: "build";
+  trial?: boolean;
   volume_id: string | null;
   volume_range: [number, number] | null;
 };

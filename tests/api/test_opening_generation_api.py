@@ -239,3 +239,100 @@ def test_opening_rewrite_and_expand_requests_do_not_change_an_accepted_chapter(a
     assert store.state() == state_before
     assert (canon_path.read_bytes() if canon_path.exists() else None) == canon_before
     assert not file_projects._active_file_generation_jobs
+
+def test_trial_scene_is_candidate_only_until_confirmed_and_preserves_facts_on_discard(api, monkeypatch):
+    from packages.story_core.agents import pipeline
+    from packages.story_core.canon.registry import CanonRegistry
+    from packages.story_core.modular_bundle_adapter import adapt_modular_bundle_to_legacy
+    from tests.story_core.test_generated_candidate_semantics import Director, Writer, SemanticReview
+
+    requests = []
+    class SceneDirector(Director):
+        def complete(self, request):
+            requests.append(request.prompt)
+            return {**super().complete(request), "entity_requirements": []}
+
+    class SceneWriter(Writer):
+        def complete(self, request):
+            requests.append(request.prompt)
+            return super().complete(request)
+
+    class TrialEngine:
+        def __init__(self, *, project_root, **_):
+            self.root = project_root
+
+        def generate_next_chapter(self, story):
+            modular = pipeline.run_modular_pipeline(
+                project_root=self.root, chapter_number=1, canon_registry=CanonRegistry(),
+                director_runtime=SceneDirector(), writer_runtime=SceneWriter(_long_body("夜班失物处")),
+                consistency_runtime=SemanticReview("supported", None),
+            )
+            return adapt_modular_bundle_to_legacy(story=story, modular_bundle=modular, chapter_number=1)
+
+    monkeypatch.setattr("packages.story_core.engine.StoryEngine", TrialEngine)
+    monkeypatch.setattr(pipeline, "_default_consistency_runtime", lambda root: SemanticReview("supported", None))
+    client, _export_root, _jobs, _continuous = api
+    created = client.post("/file-projects", json={
+        "mode": "trial", "title": "夜班失物处", "novel_type_id": "urban",
+        "publication_platform_id": "fanqie", "reader_channel_id": "female",
+    })
+    assert created.status_code == 201, created.text
+    project = created.json()
+    assert project["next_path"].endswith("/trial")
+    base = f"/file-projects/{project['project_id']}"
+    store = FileProjectStore(Path(project["source_path"]))
+    scene = {"goal": "夜班船工要找到失主", "obstacle": "两人拿着相同的号码牌", "payoff": "失主主动承认换过号码牌"}
+    assert client.put(base + "/opening-trial", json={**scene, "obstacle": " "}).status_code == 422
+    assert client.put(base + "/opening-trial", json=scene).json() == scene
+    assert client.get(base + "/opening-trial").json() == scene
+    assert [c["chapter_number"] for c in store.project_outline()["chapters"]] == [1]
+    intent = client.get(base + "/future-intent").json()
+    assert client.put(base + "/future-intent", json={"text": "让失主先指出号码牌的缺口", "expected_source": intent["source"]}).status_code == 200
+    facts_before = store._candidate_canon_view()
+    state_before = store.persisted_state()
+    assert client.post(base + "/generate-next", json={}).status_code == 409
+    for decision in ("discard", "confirm"):
+        started = client.post(base + "/generation-jobs", json={})
+        assert started.status_code == 200, started.text
+        job = client.get(base + "/generation-jobs/" + started.json()["job_id"]).json()
+        assert job["status"] == "completed", job
+        pending = [c for c in store.candidate_store.list(chapter_number=1) if c.status == "pending"]
+        assert len(pending) == 1 and store.chapter_numbers() == []
+        assert client.put(base + "/opening-trial", json=scene).status_code == 409
+        assert store.opening_setup()["next_path"].endswith(f"/write?chapter=1&candidate={pending[0].candidate_id}")
+        path = base + f"/candidates/{pending[0].candidate_id}"
+        if decision == "confirm":
+            assert any(scene["goal"] in prompt for prompt in requests)
+            assert all("让失主先指出号码牌的缺口" in prompt for prompt in requests)
+            assert "番茄" in requests[-1]
+            version = client.get(path).json()["workflow"]
+            edited = client.post(path + "/edit", json={
+                "body": pending[0].body + "他将号码牌放回桌面。",
+                "expected": version["revision"], "expected_source": version["source_revision"],
+            })
+            assert edited.status_code == 200, edited.text
+            path = base + "/candidates/" + edited.json()["candidate"]["candidate_id"]
+            assert client.post(path + "/confirm").json()["detail"] == "candidate_review_required"
+            monkeypatch.setattr(file_projects._file_generation_executor, "submit",
+                                lambda fn, *args, **kwargs: _jobs.append((fn, args, kwargs)))
+            review = client.post(path + "/recheck", json={"expected": edited.json()["workflow"]["revision"]})
+            assert review.status_code == 200, review.text
+            fn, args, kwargs = _jobs[-1]
+            fn(*args, **kwargs)
+            reviewed_job = client.get(base + "/generation-jobs/" + review.json()["job_id"]).json()
+            assert reviewed_job["status"] == "completed", reviewed_job
+        response = client.post(path + "/" + decision)
+        assert response.status_code == 200, response.text
+        if decision == "discard":
+            assert store._candidate_canon_view() == facts_before
+            assert store.persisted_state() == state_before and store.chapter_numbers() == []
+    assert store.persisted_state()["current_chapter"] == 1
+    assert client.put(base + "/opening-trial", json=scene).status_code == 409
+    assert not store.volume_workflow_status(2).get("trial")
+    old = client.get(base + "/future-intent").json()
+    assert old["from_chapter"] == 2
+    saved = client.put(base + "/future-intent", json={"text": "下章让失主先作选择", "expected_source": old["source"]})
+    assert saved.status_code == 200, saved.text
+    assert saved.json() == client.get(base + "/future-intent").json()
+    assert saved.json()["from_chapter"] == 2 and saved.json()["text"] == "下章让失主先作选择"
+    assert client.put(base + "/future-intent", json={"text": "覆盖旧版本", "expected_source": old["source"]}).status_code == 409

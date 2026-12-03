@@ -91,6 +91,7 @@ def build_contextual_prose_prompt(body: str, context: dict[str, Any]) -> str:
         "报数、口诀、表格记录、操作规程允许清单式语言；人物本来就在教学、填表或下指令时，不能只因句式整齐就报错。",
         "常见词、短段落、不是而是、比喻数量都只能作为线索。必须解释这一处在上下文中造成了什么具体阅读问题。",
         "不要用新增微表情、身体反应、更多形容词来机械替换。保留必要术语和人物原有口吻。拿不准则不列为问题。",
+        "检查相邻或跨场景复述同一发现的段落。删掉其中一段，若人物选择、信息、关系和读者的情绪体验均未改变，引用两处原文并建议保留哪一处；重复中的新证据、态度变化或兑现感应保留。",
         "只返回高把握的问题。每条 quote 必须是正文中逐字连续的完整原句/片段，8至500字；重复问题提供 related_quotes。",
         "context_reason 要说明与人物、叙事用途或前后句的关系，不能只写包含某词或像AI。suggestion 必须只针对这一处。",
         '严格返回 JSON：{"pressure_check":{"planned_tone":"上游情绪","existing_costs":"既有成本","added_pressure":"新增风险或威吓","teaching_tone":"实际方式","risk_change":"风险对照结论","interaction_pressure":"互动是否越界及理由","interaction_quotes":[],"verdict":"aligned|overpressured|insufficient_context","quote":"问题原句或空串","reason":"对照理由","suggestion":"定向建议或空串"},"summary":"结论","issues":[{"category":"ai_flavor|dialogue|prose","title":"具体问题","quote":"原句","related_quotes":[],"context_reason":"上下文理由","suggestion":"定向建议"}]}。没有问题返回 issues:[]，不要凑数，不输出AI率。',

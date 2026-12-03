@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from packages.story_core.publication_platforms import publication_platform_context, render_publication_guidance
 from packages.story_core.book_style import render_book_writing_preferences
 from packages.story_core.chapter_length_policy import (
     CHAPTER_HARD_MAX_CHARS,
@@ -32,40 +33,6 @@ def _render_director_artifact(request: WriterRequest) -> str:
         "## 开场状态",
         artifact.opening_state,
     ]
-    contract = artifact.outline_contract
-    if contract is not None:
-        lines.extend(
-            [
-                "",
-                "## 上游章节执行合同（必须落实，不得擅自改写）",
-                f"核心冲突：{contract.core_conflict or '（未提供）'}",
-                f"开场承接：{contract.opening_carry or '（未提供）'}",
-                f"本章收益：{contract.gain or '（未提供）'}",
-                f"本章代价：{contract.cost or '（未提供）'}",
-                f"目标状态变化：{contract.state_delta or '（未提供）'}",
-                f"中段反馈：{contract.mid_feedback or '（未提供）'}",
-                f"计划转折：{contract.planned_turn or '（未提供）'}",
-                f"计划章末钩子：{contract.planned_hook or '（未提供）'}",
-            ]
-        )
-        if contract.payoff_contract:
-            lines.append(
-                "收益合同："
-                + "；".join(
-                    f"{key}={value}"
-                    for key, value in contract.payoff_contract.items()
-                )
-            )
-        if contract.must_not_write:
-            lines.append("禁止提前写：" + "；".join(contract.must_not_write))
-        lines.extend(
-            [
-                "合同规则：必须兑现收益与代价，落地目标状态变化；不得提前写入禁止事项；"
-                "章末必须让计划钩子在正文末段出现。",
-                "下方人物意图只包括 Director 最终保留或改写的 scene-level intents；"
-                "不要从其他角色提案补回已删除、延后、阻断或被要求保持沉默的行为。",
-            ]
-        )
     lines.extend(["", "## 场景节拍"])
     for beat in artifact.scene_beats:
         lines.append(
@@ -118,24 +85,24 @@ def _render_outline_contract(request: WriterRequest) -> str:
     return "\n".join(
         [
             "## 上游章节执行合同",
-            f"开场必须承接：{contract.opening_carry}",
+            f"开场承接：{contract.opening_carry}",
             f"核心冲突：{contract.core_conflict}",
-            f"本章必须推进：{contract.state_delta}",
-            f"本章必须获得：{contract.gain}",
-            f"本章已确定的成本：{contract.cost or '无新增代价'}",
+            f"本章收益：{contract.gain}",
+            f"本章代价：{contract.cost or '无新增代价'}",
             f"本章情绪方向：{contract.emotional_change or '依人物处境自然变化，不默认升级紧张'}",
-            f"本章最终状态变化：{contract.state_delta}",
+            f"目标状态变化：{contract.state_delta}",
             f"中段反馈：{contract.mid_feedback}",
             f"计划转折：{contract.planned_turn}",
-            f"本章禁止提前解决：{'；'.join(contract.must_not_write)}",
-            f"章末必须交出：{contract.planned_hook}",
+            f"禁止提前写：{'；'.join(contract.must_not_write)}",
+            f"计划章末钩子：{contract.planned_hook}",
             f"收益合同：{contract.payoff_contract}",
+            "人物行动沿用导演最终保留的场景意图，不补回已删除、延后或要求保持沉默的行为。",
             "Director scene beats 是执行步骤；本合同是剧情边界。planned_hook 需自然落地，不能机械照抄，"
             "也不能越过本章 ending boundary 去解决后续内容。",
             "若导演的动作强度、人物意图、情绪或下一步压力与本合同冲突，以本合同为准：保留事件和结果，"
             "自行纠正不相符的表达方式。导演新增的喝令、恐吓、暴力扣腕或反复伤痛不是必须执行的事实。"
             "原有险情与真实战斗后果仍需兑现，不能将所有章节一律写得轻松。",
-            "已有伤势只需保持连续，不强制恶化；正常时间和资源消耗不自动升级为生死危机。未规划新增成本时不得额外追加损失。按本章情绪方向呈现耐心、缓和、信任或满足，不用反复呵斥、惊惧和伤痛证明情节有分量。",
+            "本章已确定的成本须落实；已有伤势只需保持连续，不强制恶化；正常时间和资源消耗不自动升级为生死危机。未规划新增成本时不得额外追加损失。按本章情绪方向呈现耐心、缓和、信任或满足，不用反复呵斥、惊惧和伤痛证明情节有分量。",
         ]
     )
 
@@ -389,6 +356,15 @@ def build_writer_prompt(request: WriterRequest) -> str:
     preferences = _render_writing_preferences(request)
     if preferences:
         sections.append(preferences)
+    platform = publication_platform_context(
+        request.publication_platform_id, "prose",
+        reader_channel_id=request.reader_channel_id, chapter_number=request.chapter_number,
+    )
+    if platform:
+        sections.append(
+            "## 发表定位\n" + render_publication_guidance(platform) + "\n"
+            "作者要求、小说题材、本书文风与章纲事实优先。按本章已有的场景和结果安排开场、叙述重心与收尾。"
+        )
     if request.project_title or request.genre:
         sections.append(
             "## 项目元数据"

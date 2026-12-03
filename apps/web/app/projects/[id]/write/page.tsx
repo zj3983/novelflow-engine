@@ -35,6 +35,7 @@ import {
   type VolumeWorkflowResponse,
 } from "../../../../lib/api";
 import { userFacingErrorMessage } from "../../../../lib/user-facing-error";
+import { FutureIntentEditor } from "../../../../components/ws/FutureIntentEditor";
 import { writingResumeLabel } from "../../../../lib/project-candidate-api";
 
 const PAGE_SIZE = 80;
@@ -393,11 +394,6 @@ export default function WritePage() {
     fetchProjectWritingPacket(projectId, nextChapterNumber)
       .then((packet) => {
         if (cancelled) return;
-        // Round 8 Task 5: the legacy chapter-direction picker was
-        // removed; the rolling outline (and its status) is now the
-        // source of truth for what the next chapter looks like. The
-        // packet still carries ``chapter_direction_options`` for
-        // backward compatibility, but its options list is always empty.
         setNextWritingPacket(packet);
       })
       .catch(() => {
@@ -464,9 +460,10 @@ export default function WritePage() {
   const rollingFill = nextWritingPacket?.rolling_fill ?? null;
   const endingReached = volumeWorkflow?.status === "ending_reached";
   const nextChapterNeedsOutline = isFileProject
-    && (volumeWorkflowLoading || Boolean(volumeWorkflowError) || volumeWorkflow?.status !== "detail_complete");
+    && (volumeWorkflowLoading || Boolean(volumeWorkflowError) || volumeWorkflow?.next_action !== "generate_prose");
+  const continuousAvailable = isFileProject && !volumeWorkflow?.trial && volumeWorkflow?.planning_page !== "build";
   const continuousGeneration = useContinuousGeneration({
-    enabled: isFileProject,
+    enabled: continuousAvailable,
     projectId,
     encodedProjectId,
     nextChapterNumber,
@@ -476,8 +473,11 @@ export default function WritePage() {
     preserveCandidateView: Boolean(candidateParam),
     refresh,
   });
-  const nextChapterActionLabel = volumeWorkflow?.status === "volume_missing"
-    ? "先设计下一卷"
+  const formalPlanning = volumeWorkflow?.planning_page === "build";
+  const planningHref = formalPlanning ? `/projects/${encodedProjectId}/build`
+    : `/projects/${encodedProjectId}/outline?tab=${volumeWorkflow?.status === "volume_missing" ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${volumeWorkflow?.status === "volume_missing" ? "volume_missing" : "volume_detail_required"}`;
+  const nextChapterActionLabel = formalPlanning ? "继续开书规划" : volumeWorkflow?.status === "volume_missing"
+    ? (nextChapterNumber === 1 ? "准备首卷" : "先设计下一卷")
     : volumeWorkflow?.status === "volume_plan_ready"
       ? "先生成本卷细纲"
       : volumeWorkflow?.status === "detail_partial"
@@ -656,11 +656,7 @@ export default function WritePage() {
   async function handleGenerateNextChapter() {
     if (!generationTargetId || !canGenerateNext || endingReached) return;
     if (nextChapterNeedsOutline) {
-      const reason = volumeWorkflow?.status === "volume_missing"
-        ? "volume_missing"
-        : "volume_detail_required";
-      const tab = volumeWorkflow?.status === "volume_missing" ? "arcs" : "chapters";
-      router.push(`/projects/${encodedProjectId}/outline?tab=${tab}&chapter=${nextChapterNumber}&reason=${reason}`);
+      router.push(planningHref);
       return;
     }
     const operationToken = ++operationTokenRef.current;
@@ -841,6 +837,7 @@ export default function WritePage() {
         </div>
       ) : null}
 
+      {isFileProject && <FutureIntentEditor key={projectId} projectId={projectId} onSaved={refresh} />}
       {repairRequest ? <section className="ws-card" aria-label="审查精修">
         <h2 className="ws-card__title">第 {repairRequest.chapterNumber} 章 · 按审查精修</h2>
         <p>根据当前审查定位问题句，生成局部替换；保留人物、剧情、状态和章末落点。原稿保留，复审后生成候选稿，由你查看逐处对照并确认提交。</p>
@@ -1020,7 +1017,7 @@ export default function WritePage() {
                 </Link>
               </section>
             ) : null}
-            {isFileProject && (volumeWorkflowLoading || volumeWorkflowError || (volumeWorkflow && volumeWorkflow.status !== "detail_complete")) ? (
+            {isFileProject && (volumeWorkflowLoading || volumeWorkflowError || (volumeWorkflow && volumeWorkflow.next_action !== "generate_prose")) ? (
               <section className="ws-next-step" aria-label="下一章准备状态">
                 <div>
                   <strong>{endingReached ? "已到设定的完结章" : volumeWorkflowLoading ? "正在准备下一章" : "下一章需要先完成细纲"}</strong>
@@ -1049,7 +1046,7 @@ export default function WritePage() {
                 ) : !volumeWorkflowLoading && volumeWorkflow ? (
                   <Link
                     className="ws-btn ws-btn--sm"
-                    href={`/projects/${encodedProjectId}/outline?tab=${volumeWorkflow.status === "volume_missing" ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${volumeWorkflow.status === "volume_missing" ? "volume_missing" : "volume_detail_required"}`}
+                    href={planningHref}
                   >
                     {nextChapterActionLabel}
                   </Link>
@@ -1075,7 +1072,7 @@ export default function WritePage() {
                     outlineHref={`/projects/${encodedProjectId}/outline?tab=chapters&chapter=${nextChapterNumber}`}
                   />
                 ) : null}
-                {isFileProject && (!endingReached || continuousGeneration.active) ? (
+                {continuousAvailable && (!endingReached || continuousGeneration.active) ? (
                   <ContinuousGenerationPanel
                     action={continuousGeneration.action}
                     active={continuousGeneration.active}
@@ -1093,7 +1090,7 @@ export default function WritePage() {
                 ) : null}
                 {isFileProject ? (
                   <label className="ws-project-create__field">
-                    <span>本次重写要求</span>
+                    <span>只改本章（本次重写要求）</span>
                     <textarea
                       className="ws-input"
                       rows={5}
@@ -1186,23 +1183,25 @@ export default function WritePage() {
           >
             {generatingNext ? "生成中..." : "生成第一章"}
           </button>
-          {isFileProject && (volumeWorkflowLoading || volumeWorkflowError || (volumeWorkflow && volumeWorkflow.status !== "detail_complete")) ? (
+          {isFileProject && (volumeWorkflowLoading || volumeWorkflowError || (volumeWorkflow && volumeWorkflow.next_action !== "generate_prose")) ? (
             <section className="ws-card" aria-label="第一章准备状态">
               <p className="ws-card__hint">
                 {volumeWorkflowLoading
                   ? "正在检查第一卷细纲。"
                   : volumeWorkflowError
                     ? `卷纲状态读取失败：${volumeWorkflowError}`
-                    : "请先在大纲页完成第一卷设计和整卷章节细纲。"}
+                     : formalPlanning ? "请在开书准备中完成当前章节规划。"
+                    : "可以先试写第一章，也可以先准备首卷。"}
               </p>
               {!volumeWorkflowLoading && !volumeWorkflowError && volumeWorkflow ? (
                 <Link
                   className="ws-btn ws-btn--sm ws-btn--primary"
-                  href={`/projects/${encodedProjectId}/outline?tab=${volumeWorkflow.status === "volume_missing" ? "arcs" : "chapters"}&chapter=${nextChapterNumber}`}
+                  href={planningHref}
                 >
                   {nextChapterActionLabel}
                 </Link>
               ) : null}
+              {!formalPlanning && !volumeWorkflowLoading && volumeWorkflow && <Link className="ws-btn" href={`/projects/${encodedProjectId}/trial`}>试写第一章</Link>}
             </section>
           ) : null}
           {(generatingNext || generationSteps.length > 0) ? (

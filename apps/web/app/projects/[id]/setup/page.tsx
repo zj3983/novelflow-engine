@@ -86,7 +86,7 @@ export default function OpeningSetupPage() {
       .then((response) => {
         if (!isCurrentRequest(requestToken, requestProjectId)) return;
         setSetup(response);
-        if (response.selected_id) {
+        if (!response.next_path.endsWith("/setup")) {
           setPhase("selected");
           router.replace(response.next_path);
           return;
@@ -268,11 +268,8 @@ export default function OpeningSetupPage() {
                 {pending === "select" ? "采用中..." : "采用这个方向"}
               </button>
             ) : null}
-            {errorSource === "generate" ? (
-              <Link className="ws-text-link" href={manualOutlinePath}>
-                手动填写总纲
-              </Link>
-            ) : null}
+            <Link className="ws-text-link" href={`/projects/${encodedProjectId}/trial`}>按现有想法试写</Link>
+            <Link className="ws-text-link" href={manualOutlinePath}>手动填写总纲</Link>
           </div>
         ) : null}
       </div>

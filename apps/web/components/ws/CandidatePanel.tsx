@@ -127,7 +127,8 @@ export function CandidatePanel({
   const candidateReview = candidate.quality_report?.simplified_review as SimplifiedReviewData | undefined;
   const reviewState = workflow?.review_state ?? candidate.review_binding?.state;
   const needsReview = reviewState === "unchecked" || reviewState === "stale";
-  const confirmationBlocked = needsReview || lengthBlocked || candidateReview?.status === "blocked";
+  const reviewBlocked = candidateReview?.status === "blocked";
+  const confirmationBlocked = needsReview || lengthBlocked || reviewBlocked;
   const busy = Boolean(action || working || repairDisabled);
   const hasReviewAdvice = (candidateReview?.total_issues ?? 0) > 0;
   const issueCount = candidateReview?.total_issues ?? (Array.isArray(candidate.quality_report?.issues)
@@ -159,10 +160,10 @@ export function CandidatePanel({
         <div className="ws-review-strip ws-review-strip--warning" role="status">
           <span className="ws-review-strip__mark" aria-hidden="true">!</span>
           <div>
-            <strong>{lengthBlocked ? "字数未达标，修订后才能提交" : issueCount > 0 ? `${issueCount} 条内容提醒` : "有内容需要复核"}</strong>
+            <strong>{lengthBlocked ? "字数未达标，修订后才能提交" : reviewBlocked ? "审稿发现必须修改的问题" : issueCount > 0 ? `${issueCount} 条内容提醒` : "有内容需要复核"}</strong>
             <p>{lengthBlocked
               ? `当前${bodyChars}字，目标${lengthReview?.min_chars ?? 4200}—${lengthReview?.max_chars ?? 4500}字，硬性范围${lengthReview?.hard_min_chars ?? 3800}—${lengthReview?.hard_max_chars ?? 4500}字。候选稿已保留，不会写入正式章节。`
-              : "建议读完候选稿后，再决定提交或丢弃。"}</p>
+              : reviewBlocked ? "展开审查查看原因，修订并复查后再提交。" : "建议读完候选稿后，再决定提交或丢弃。"}</p>
             {onRepair ? <button className="ws-btn ws-btn--sm" type="button" disabled={busy || editedBody !== null} onClick={onRepair}>按审查精修</button> : null}
           </div>
         </div>

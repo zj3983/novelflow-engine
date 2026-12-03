@@ -4,7 +4,8 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
+from typing import Annotated
 
 from packages.story_core.candidate_draft import CandidateDraft
 from packages.story_core.candidate_editing import candidate_authority, save_edit
@@ -159,6 +160,20 @@ def _raise_candidate_error(exc: ValueError) -> None:
     raise HTTPException(status_code=400, detail=detail) from exc
 
 
+SceneText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+
+
+class TrialSceneRequest(BaseModel):
+    goal: SceneText
+    obstacle: SceneText
+    payoff: SceneText
+
+
+class FutureIntentRequest(BaseModel):
+    text: str
+    expected_source: str
+
+
 def register_file_project_candidate_routes(
     router: APIRouter,
     *,
@@ -170,6 +185,42 @@ def register_file_project_candidate_routes(
     chapter_payload: Callable[[FileProjectStore, int], dict[str, Any]],
     start_review_job: Callable[..., dict[str, object]],
 ) -> None:
+    @router.get("/file-projects/{project_id}/opening-trial")
+    def get_opening_trial(project_id: str):
+        store = store_for(project_id)
+        outline = store.project_outline()
+        chapter = next((c for c in outline["chapters"] if c["chapter_number"] == 1), {})
+        return {key: chapter.get(key, "") for key in ("goal", "obstacle", "payoff")}
+
+    @router.put("/file-projects/{project_id}/opening-trial")
+    def save_opening_trial(project_id: str, payload: TrialSceneRequest):
+        from packages.story_core.opening_setup_store import prepare_opening_trial
+        store = store_for(project_id)
+        assert_mutation_allowed(store)
+        try:
+            return prepare_opening_trial(store, **payload.model_dump())
+        except ValueError as exc:
+            raise HTTPException(409, detail=str(exc)) from exc
+
+    @router.get("/file-projects/{project_id}/future-intent")
+    def get_future_intent(project_id: str):
+        from packages.story_core.longform_lifecycle import author_future_intent
+        store = store_for(project_id)
+        with project_update_lock(store.root):
+            return {"text": author_future_intent(store), "source": source_fingerprint(store),
+                    "from_chapter": int(store.persisted_state().get("current_chapter") or 0) + 1}
+
+    @router.put("/file-projects/{project_id}/future-intent")
+    def update_future_intent(project_id: str, payload: FutureIntentRequest):
+        from packages.story_core.longform_lifecycle import save_future_intent
+        store = store_for(project_id)
+        assert_mutation_allowed(store)
+        try:
+            save_future_intent(store, payload.text, expected_source=payload.expected_source)
+        except ValueError as exc:
+            _raise_candidate_error(exc)
+        return get_future_intent(project_id)
+
     @router.get("/file-projects/{project_id}/candidates")
     def list_file_project_candidates(
         project_id: str,

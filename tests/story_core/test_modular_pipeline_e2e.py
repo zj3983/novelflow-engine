@@ -44,7 +44,7 @@ from packages.story_core.agents.contracts import (
     WriterRequest,
 )
 from packages.story_core.agents.director import DirectorAgent
-from packages.story_core.agents.writer.prompt import _render_director_artifact
+from packages.story_core.agents.writer.prompt import build_writer_prompt
 from packages.story_core.canon.registry import CanonRegistry
 from packages.story_core.continuity.delta import ContinuityDelta
 from packages.story_core.context.writer_context import WriterContext
@@ -488,10 +488,10 @@ def test_legacy_outline_prohibitions_reach_director_contract_and_writer(tmp_path
     assert artifact.outline_contract.payoff_contract == {"required": "拿到通行证"}
     assert artifact.hook == "通行证背面有血字"
     assert "禁止提前写：不得提前揭开幕后人" in runtime.calls[0].prompt
-    writer_view = _render_director_artifact(
+    writer_view = build_writer_prompt(
         WriterRequest(chapter_number=1, director_artifact=artifact)
     )
-    assert "禁止提前写：不得提前揭开幕后人" in writer_view
+    assert writer_view.count("禁止提前写：不得提前揭开幕后人") == 1
 
 
 def test_writer_context_falls_back_to_legacy_when_story_system_is_partial(

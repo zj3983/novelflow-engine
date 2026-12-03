@@ -10,7 +10,7 @@ CHAPTER_COUNT = 3
 
 
 def opening_graph(project, *, bind_topology=True, chapter_count=CHAPTER_COUNT):
-    if isinstance(chapter_count, bool) or not isinstance(chapter_count, int) or not CHAPTER_COUNT <= chapter_count <= 200:
+    if isinstance(chapter_count, bool) or not isinstance(chapter_count, int) or chapter_count < CHAPTER_COUNT:
         raise ValueError("opening_chapter_window_invalid")
     world = build_world_build_graph(project)
     specs = dict(world.specs)
@@ -29,7 +29,7 @@ def opening_graph(project, *, bind_topology=True, chapter_count=CHAPTER_COUNT):
 
     add("opening_input", "作者开局输入", kind="imported")
     add("story_core", "故事核心", ("opening_input",), instructions="完整定义故事承诺、主角目标、核心冲突、失败代价和结局方向。", tokens=4000)
-    add("character_seeds", "角色种子", ("story_core",), instructions="生成4至6名具名角色，包含主角、阶段反派、长期反派、配角；使用正式角色分类与动机契约。")
+    add("character_seeds", "角色种子", ("story_core",), instructions="生成4至6名具名角色，包含主角、阶段反派、长期反派、配角；眼前目标写会采取的行动，动机解释为什么。开篇主要人物不使用待查或待定占位。")
     root = specs["world_input"]
     specs["world_input"] = replace(root, kind="deterministic", task=replace(
         root.task, dependencies=("opening_input", "story_core", "character_seeds"),
@@ -41,8 +41,8 @@ def opening_graph(project, *, bind_topology=True, chapter_count=CHAPTER_COUNT):
     add("detailed_characters", "详细角色", ("character_seeds", *world.definition.ordered_task_ids), instructions="沿用种子全部角色姓名与分类，补足正式角色卡，包括身份、经历、生活、动机、行为与声音。", tokens=14000)
     add("relationships", "角色关系", ("detailed_characters",), instructions="只在已提交角色之间定义关系。source和target使用角色姓名，禁止自环，id唯一。")
     add("longform_story_engine", "长篇故事引擎", ("story_core", "detailed_characters", "relationships", "story_engine_compat"), instructions="以既有世界约束和人物关系建立可持续的冲突循环、升级与最终兑现。")
-    add("book_outline", "全书大纲", ("story_core", "longform_story_engine"), instructions="完整填写全书overall：故事、主题、前后台故事、目标、结局画面、主角目标、冲突、成长、结局方向、核心完结章与扩展上限。")
-    add("volume_plan", "分卷规划", ("book_outline", "detailed_characters", "longform_story_engine"), instructions="覆盖全书。除最后一卷外每卷至少50章，区间连续不重叠；填写情绪曲线、钩子、不可逆变化、恰好三个key_results、具名阶段反派与长期反派痕迹，以及完整覆盖每卷区间的story_nodes。", tokens=10000)
+    add("book_outline", "全书大纲", ("story_core", "longform_story_engine"), instructions="完整填写全书overall：故事、主题、前后台故事、目标、结局画面、主角目标、冲突、成长、结局方向、核心完结章、预计章数和扩展上限，覆盖至少前三章。篇幅待定时planned_length填0；已确定的规划章数须覆盖核心完结章。")
+    add("volume_plan", "分卷规划", ("book_outline", "detailed_characters", "longform_story_engine"), instructions="覆盖全书。除最后一卷外每卷至少50章，区间连续不重叠；填写情绪曲线、钩子、不可逆变化、恰好三个key_results、具名阶段反派与长期反派痕迹。本步确定卷目标和卷末变化。详细事件节点统一在下一步事件链填写，本步story_nodes留空。", tokens=10000)
     add("event_chains", "事件链", ("volume_plan", "relationships"), instructions="为每卷给出约每15章一个story node，完整覆盖分卷区间。每个节点包含目标、压力、转折、兑现和后续影响。", tokens=10000)
     previous = None
     for number in range(1, chapter_count + 1):

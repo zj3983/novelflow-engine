@@ -18,6 +18,8 @@ export type ProductCommon = {
   refresh_after_ms?: number;
 };
 export type BuildProduct = ProductCommon & {
+  volume_review?: { last_chapter: number; closing: string; resolved: string[]; open_threads: string[];
+    next_title: string; next_goal: string; next_payoff: string };
   progress: { completed: number; total: number; label: string };
   parts: Array<{ selection: string; title: string; status: ProductStatus }>;
   selected?: {

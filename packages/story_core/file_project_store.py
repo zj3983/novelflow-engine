@@ -5096,20 +5096,8 @@ class FileProjectStore(
         return OpeningDirectionSet.model_validate(self._read_json(path, {})).model_dump(mode="json")
 
     def opening_setup(self) -> dict[str, Any]:
-        project = self.project()
-        candidates = self.opening_directions()
-        project_id = str(project.get("project_id") or self.root.name)
-        public_project_id = project_id if project_id.startswith("file:") else f"file:{project_id}"
-        selected_id = str((candidates or {}).get("selected_id") or "")
-        pipeline_stage = str(project.get("pipeline_stage") or "idea_pending")
-        next_page = "outline" if selected_id or pipeline_stage == "outlining" else "setup"
-        return {
-            "brief": self.opening_brief(),
-            "directions": list((candidates or {}).get("directions") or []),
-            "selected_id": selected_id,
-            "pipeline_stage": pipeline_stage,
-            "next_path": f"/projects/{quote(public_project_id, safe='')}/{next_page}",
-        }
+        from packages.story_core.opening_setup_store import OpeningSetupStoreMixin
+        return OpeningSetupStoreMixin.opening_setup(self)
 
     def _selected_opening_direction(self) -> dict[str, Any] | None:
         payload = self.opening_directions()
@@ -7447,7 +7435,9 @@ class FileProjectStore(
         outline_status = self.rolling_fill_status(target_chapter)
         if outline_status.get("status") not in {"present", "legacy"}:
             raise ValueError(f"chapter_outline_required:{target_chapter}")
-        self.require_volume_detail_for_prose(target_chapter)
+        workflow = self.require_volume_detail_for_prose(target_chapter)
+        if workflow.get("trial") and persist:
+            raise ValueError("opening_candidate_confirmation_required")
         chapter_direction = self._resolve_chapter_direction(state, project, target_chapter, chapter_direction_id)
         if chapter_direction:
             state = dict(state)

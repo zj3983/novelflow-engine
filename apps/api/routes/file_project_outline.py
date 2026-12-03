@@ -123,7 +123,8 @@ def register_file_project_outline_routes(
         target_chapter: int,
     ) -> dict[str, Any]:
         try:
-            return store_for(project_id).volume_workflow_status(target_chapter)
+            from packages.story_core.opening_build.execution import writing_workflow
+            return writing_workflow(store_for(project_id), target_chapter)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

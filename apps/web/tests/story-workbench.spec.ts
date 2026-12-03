@@ -1688,6 +1688,9 @@ test("projects page creates tabs with complete keyboard navigation", async ({ pa
   await expect(tabpanel).toHaveAttribute("aria-labelledby", "creation-mode-blank");
 
   await blankTab.press("ArrowRight");
+  const trialTab = page.getByRole("tab", { name: "按现有想法试写" });
+  await expect(trialTab).toBeFocused();
+  await trialTab.press("ArrowRight");
   await expect(continuationTab).toBeFocused();
   await expect(continuationTab).toHaveAttribute("aria-selected", "true");
   await continuationTab.press("ArrowRight");
@@ -1695,6 +1698,8 @@ test("projects page creates tabs with complete keyboard navigation", async ({ pa
   await inspirationTab.press("ArrowLeft");
   await expect(continuationTab).toBeFocused();
   await continuationTab.press("ArrowLeft");
+  await expect(trialTab).toBeFocused();
+  await trialTab.press("ArrowLeft");
   await expect(blankTab).toBeFocused();
   await blankTab.press("Home");
   await expect(inspirationTab).toBeFocused();
@@ -2059,7 +2064,7 @@ test("opening setup generates three plain radio sections and selects the second 
           openingSetupPayload({
             directions: openingDirections,
             selectedId: "direction-2",
-            nextPath: `${OPENING_PROJECT_PATH}/outline`,
+            nextPath: `${OPENING_PROJECT_PATH}/build`,
           }),
         ),
       });
@@ -2120,7 +2125,7 @@ test("opening setup generates three plain radio sections and selects the second 
     button.click();
   });
 
-  await expect(page).toHaveURL(`${OPENING_PROJECT_PATH}/outline`);
+  await expect(page).toHaveURL(`${OPENING_PROJECT_PATH}/build`);
   expect(selectionUrls).toHaveLength(1);
   expect(decodeURIComponent(new URL(selectionUrls[0]).pathname)).toContain(
     `/file-projects/${OPENING_PROJECT_ID}/opening-directions/direction-2/select`,
@@ -2160,7 +2165,7 @@ test("opening setup ignores a delayed select response after navigating away", as
         openingSetupPayload({
           directions: openingDirections,
           selectedId: "direction-2",
-          nextPath: `${OPENING_PROJECT_PATH}/outline`,
+          nextPath: `${OPENING_PROJECT_PATH}/build`,
         }),
       ),
     });
@@ -2218,7 +2223,7 @@ test("opening setup immediately replaces the route when GET is already selected"
         openingSetupPayload({
           directions: openingDirections,
           selectedId: "direction-2",
-          nextPath: `${OPENING_PROJECT_PATH}/outline`,
+          nextPath: `${OPENING_PROJECT_PATH}/build`,
         }),
       ),
     });
@@ -2226,7 +2231,7 @@ test("opening setup immediately replaces the route when GET is already selected"
 
   await page.goto(`${OPENING_PROJECT_PATH}/setup`);
 
-  await expect(page).toHaveURL(`${OPENING_PROJECT_PATH}/outline`);
+  await expect(page).toHaveURL(`${OPENING_PROJECT_PATH}/build`);
   expect(openingMethods.length).toBeGreaterThan(0);
   expect(openingMethods.every((method) => method === "GET")).toBe(true);
 });
