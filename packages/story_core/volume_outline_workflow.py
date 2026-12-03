@@ -200,6 +200,7 @@ class VolumeOutlineWorkflowMixin:
                 "status": "volume_missing",
                 "detail_status": "volume_missing",
                 "next_action": "generate_prose" if trial else "design_next_volume",
+                **({"first_volume": True} if not outline.get("arcs") else {}),
                 **({"trial": True} if trial else {}),
                 "volume_id": None,
                 "volume_range": None,
@@ -246,6 +247,41 @@ class VolumeOutlineWorkflowMixin:
             **({"trial": True} if trial else {}),
             "volume_id": str(volume["id"]),
             "volume_range": [start, end],
+        }
+
+    def confirmed_volume_review(self, next_chapter: int) -> dict[str, Any] | None:
+        state = self.persisted_state()
+        if next_chapter <= 1 or state.get("current_chapter") != next_chapter - 1:
+            return None
+        arcs = self.project_outline()["arcs"]
+        previous = next((arc for arc in arcs if arc["end_chapter"] == next_chapter - 1), None)
+        if previous is None:
+            return None
+        previous_start = previous["start_chapter"]
+        upcoming = next((arc for arc in arcs if arc["start_chapter"] == next_chapter), {})
+        summaries = [item for item in state.get("chapter_summaries", [])
+                     if previous_start <= item["chapter_number"] < next_chapter]
+        last_chapter = self.snapshot_store.read_json(
+            self.story_system_dir / "chapters" / f"{next_chapter - 1:04d}.json", {}
+        )
+        closing = last_chapter.get("chapter_summary") or {}
+        ledger = self.foreshadowing_ledger()
+        resolved = list(dict.fromkeys([
+            *(thread for item in [*summaries, closing] for thread in item.get("resolved_threads", []) if thread),
+            *(item.text for item in ledger if item.status == "resolved"
+              and previous_start <= (item.resolved_chapter or 0) < next_chapter),
+        ]))
+        return {
+            "last_chapter": next_chapter - 1,
+            "closing": closing.get("summary") or "",
+            "resolved": resolved,
+            "open_threads": list(dict.fromkeys([
+                *(item.text for item in ledger if item.status in {"open", "reinforced"}),
+                *(thread for thread in closing.get("unresolved_threads", []) if thread and thread not in resolved),
+            ])),
+            "next_title": upcoming.get("title", ""),
+            "next_goal": upcoming.get("goal", ""),
+            "next_payoff": upcoming.get("payoff", ""),
         }
 
     def require_volume_detail_for_prose(self, target_chapter: int) -> dict[str, Any]:

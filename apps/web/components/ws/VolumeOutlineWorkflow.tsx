@@ -14,6 +14,7 @@ import {
   type RollingOutlineChapter,
   type VolumeWorkflowResponse,
 } from "../../lib/api";
+import { VolumeReviewCard } from "./VolumeReviewCard";
 import { userFacingErrorMessage } from "../../lib/user-facing-error";
 
 type VolumeOutlineWorkflowProps = {
@@ -130,14 +131,14 @@ export function VolumeOutlineWorkflow({
     <>
       {workflow ? (
         <section className="ws-outline-generation-progress" aria-label="当前卷写作流程">
-          <strong>{volume?.title || (workflow.volume_range ? "当前卷" : workflow.target_chapter === 1 ? "首卷" : "下一卷")}</strong>
+          <strong>{volume?.title || (workflow.volume_range ? "当前卷" : (workflow.first_volume || workflow.target_chapter === 1) ? "首卷" : "下一卷")}</strong>
           {workflow.volume_range ? (
             <p>
               第 {workflow.volume_range[0]}-{workflow.volume_range[1]} 章，
               章节细纲已完成 {progress.completed}/{progress.total} 章。
             </p>
           ) : (
-            <p>{workflow.target_chapter === 1 ? "先准备首卷，再填写章节细纲。" : "上一卷已经写完，需要先设计下一卷，再生成整卷章节细纲。"}</p>
+            <p>{(workflow.first_volume || workflow.target_chapter === 1) ? "先准备首卷，再填写章节细纲。" : "上一卷已经写完，需要先设计下一卷，再生成整卷章节细纲。"}</p>
           )}
           {reason === "volume_missing" ? (
             <p>你刚才要生成第 {nextChapter} 章，但这一章还没有所属的新卷。</p>
@@ -147,7 +148,7 @@ export function VolumeOutlineWorkflow({
           <div className="ws-outline-generation__actions">
             {workflow.status === "volume_missing" ? (
               <button className="ws-btn ws-btn--primary" type="button" disabled={busy} onClick={() => void runAction("design")}>
-                {busy ? "设计中..." : workflow.target_chapter === 1 ? "准备首卷" : "设计下一卷"}
+                {busy ? "设计中..." : (workflow.first_volume || workflow.target_chapter === 1) ? "准备首卷" : "设计下一卷"}
               </button>
             ) : workflow.status === "volume_plan_ready" || workflow.status === "detail_partial" ? (
               <button
@@ -166,6 +167,7 @@ export function VolumeOutlineWorkflow({
           </div>
         </section>
       ) : null}
+      {workflow?.volume_review && <VolumeReviewCard review={workflow.volume_review} projectId={projectId} onSaved={() => void refreshWorkspace()} />}
       {error ? <p className="ws-error">卷纲流程加载失败：{userFacingErrorMessage(error)}</p> : null}
     </>
   );

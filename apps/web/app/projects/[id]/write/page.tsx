@@ -477,7 +477,7 @@ export default function WritePage() {
   const planningHref = formalPlanning ? `/projects/${encodedProjectId}/build`
     : `/projects/${encodedProjectId}/outline?tab=${volumeWorkflow?.status === "volume_missing" ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${volumeWorkflow?.status === "volume_missing" ? "volume_missing" : "volume_detail_required"}`;
   const nextChapterActionLabel = formalPlanning ? "继续开书规划" : volumeWorkflow?.status === "volume_missing"
-    ? (nextChapterNumber === 1 ? "准备首卷" : "先设计下一卷")
+    ? (volumeWorkflow.first_volume || nextChapterNumber === 1 ? "准备首卷" : "先设计下一卷")
     : volumeWorkflow?.status === "volume_plan_ready"
       ? "先生成本卷细纲"
       : volumeWorkflow?.status === "detail_partial"
@@ -1029,7 +1029,7 @@ export default function WritePage() {
                       : volumeWorkflowError
                         ? "大纲状态暂时无法读取，请稍后重试或查看运行记录。"
                         : volumeWorkflow?.status === "volume_missing"
-                          ? "先设计新一卷，再生成这一卷的章节细纲。"
+                          ? (volumeWorkflow.first_volume ? "先补首卷规划，再准备后续章节细纲。" : "先设计新一卷，再生成这一卷的章节细纲。")
                           : volumeWorkflow?.status === "detail_partial"
                             ? `请先补完第 ${volumeWorkflow?.volume_range?.[0]}–${volumeWorkflow?.volume_range?.[1]} 章的细纲。`
                             : `请先完成第 ${volumeWorkflow?.volume_range?.[0]}–${volumeWorkflow?.volume_range?.[1]} 章的细纲。`}

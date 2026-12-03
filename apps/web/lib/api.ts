@@ -1664,6 +1664,16 @@ export type VolumeWorkflowStatus =
   | "detail_partial"
   | "detail_complete";
 
+export type ConfirmedVolumeReview = {
+  last_chapter: number;
+  closing: string;
+  resolved: string[];
+  open_threads: string[];
+  next_title: string;
+  next_goal: string;
+  next_payoff: string;
+};
+
 export type VolumeWorkflowResponse = {
   schema_version: "volume-workflow/v1";
   target_chapter: number;
@@ -1677,6 +1687,8 @@ export type VolumeWorkflowResponse = {
     | "generate_prose";
   planning_page?: "build";
   trial?: boolean;
+  first_volume?: boolean;
+  volume_review?: ConfirmedVolumeReview;
   volume_id: string | null;
   volume_range: [number, number] | null;
 };

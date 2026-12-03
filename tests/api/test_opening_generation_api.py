@@ -328,7 +328,15 @@ def test_trial_scene_is_candidate_only_until_confirmed_and_preserves_facts_on_di
             assert store.persisted_state() == state_before and store.chapter_numbers() == []
     assert store.persisted_state()["current_chapter"] == 1
     assert client.put(base + "/opening-trial", json=scene).status_code == 409
-    assert not store.volume_workflow_status(2).get("trial")
+    next_step = store.volume_workflow_status(2)
+    assert next_step["first_volume"] and next_step["next_action"] == "design_next_volume" and not next_step.get("trial")
+    from tests.story_core.test_file_project_store import _NextVolumeGenerator, _designed_next_volume
+
+    chapter_before = store.chapter(1)
+    generator = _NextVolumeGenerator(_designed_next_volume(start_chapter=1, end_chapter=50))
+    first_volume = store.design_next_volume(generator)
+    assert first_volume["volume_range"] == [1, 50]
+    assert store.chapter(1) == chapter_before and store.persisted_state()["current_chapter"] == 1
     old = client.get(base + "/future-intent").json()
     assert old["from_chapter"] == 2
     saved = client.put(base + "/future-intent", json={"text": "下章让失主先作选择", "expected_source": old["source"]})

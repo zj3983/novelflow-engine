@@ -124,7 +124,14 @@ def register_file_project_outline_routes(
     ) -> dict[str, Any]:
         try:
             from packages.story_core.opening_build.execution import writing_workflow
-            return writing_workflow(store_for(project_id), target_chapter)
+            store = store_for(project_id)
+            workflow = writing_workflow(store, target_chapter)
+            volume = workflow["volume_range"]
+            if target_chapter > 1 and workflow["status"] != "ending_reached" and (not volume or volume[0] == target_chapter):
+                review = store.confirmed_volume_review(target_chapter)
+                if review:
+                    workflow["volume_review"] = review
+            return workflow
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
