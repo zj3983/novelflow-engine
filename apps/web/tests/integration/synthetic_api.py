@@ -233,14 +233,14 @@ class SyntheticCandidateGenerator:
 
         quality_report = {
             "ok": not hard_blocked,
-            "issues": ["canon.hard_blocker"] if hard_blocked else [],
+            "issues": ["遗嘱日期与已确认时间线冲突。"] if hard_blocked else [],
             "writing_review": {
                 "pass": not hard_blocked,
                 "blocking": (
                     [
                         {
                             "code": "canon.hard_blocker",
-                            "message": "合成 Canon blocker：遗嘱日期与已确认时间线冲突。",
+                            "message": "遗嘱日期与已确认时间线冲突。",
                             "source": "canon",
                             "evidence": "synthetic-confirmed-timeline",
                         }

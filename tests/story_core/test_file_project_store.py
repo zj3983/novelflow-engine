@@ -5081,8 +5081,12 @@ def test_volume_workflow_status_reports_missing_plan_partial_and_ready(tmp_path)
     store = _prepare_next_volume_design_project(tmp_path)
     assert store.volume_workflow_status(51)["status"] == "volume_missing"
     assert store.volume_workflow_status(51)["next_action"] == "design_next_volume"
+    before_planning = store.confirmed_volume_review(51)
+    assert before_planning["last_chapter"] == 50 and not before_planning["next_goal"]
+    assert store.confirmed_volume_review(49) is None
 
     store.design_next_volume(_NextVolumeGenerator())
+    assert store.confirmed_volume_review(51)["next_goal"] == _designed_next_volume().goal
     planned = store.volume_workflow_status(51)
     assert planned["status"] == "volume_plan_ready"
     assert planned["next_action"] == "generate_volume_detail"

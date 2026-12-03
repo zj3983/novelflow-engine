@@ -20,6 +20,7 @@ chapter plan into prose. The boundary contract is:
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -40,6 +41,7 @@ from packages.story_core.agents.writer.runtime import (
     GatewayWriterRuntime,
     WriterRuntime,
 )
+from packages.story_core import geng8
 from packages.story_core.prompt_call_log import (
     PromptCallLog,
     prompt_call_recording,
@@ -135,6 +137,179 @@ def test_writer_agent_takes_one_request_and_returns_one_result() -> None:
     # The agent must consume exactly one model call per request —
     # no hidden expansion or rewrite passes.
     assert result.notes == ""
+
+
+@pytest.mark.parametrize(
+    ("packs", "modules", "guidance", "expected"),
+    [
+        (["chinese-webnovel-skills"], ["chinese-webnovel-skills::slang"], "", True),
+        (["chinese-webnovel-skills"], None, "", True),
+        (["chinese-webnovel-skills"], [], "", False),
+        ([], [], "联网加入网络用语或者融梗", True),
+        ([], [], "写得幽默一点", False),
+        (["chinese-webnovel-skills"], None, "本章不要使用网络用语", False),
+        (["chinese-webnovel-skills"], None, "本章不加梗", False),
+    ],
+)
+def test_slang_search_reaches_only_the_requested_draft(monkeypatch, packs, modules, guidance, expected):
+    sent = []
+    dictionary_requests = []
+    source = {"title": "职场流行语", "url": "https://example.org/slang",
+              "content": "班味形容工作留下的疲惫气息。", "published_date": "2025-12-02"}
+
+    def search(request, timeout):
+        if request.get_method() == "GET":
+            dictionary_requests.append(request.full_url)
+            raise TimeoutError()
+        sent.append(json.loads(request.data))
+        assert request.full_url == "https://api.tavily.com/search"
+        rows = [
+            {"title": "缺少内容"},
+            {"title": "采访报道", "url": "https://example.org/news", "content": "办公室里同事们正在加班。"},
+            {"title": "校园热梗", "url": "https://example.org/campus", "content": "用来形容期末考试前临时复习。"},
+            source, source,
+        ]
+        return BytesIO(json.dumps({"results": rows}).encode())
+
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+    monkeypatch.setattr("urllib.request.urlopen", search)
+    runtime = _RecordingRuntime(responses=["他赶上了电梯。"])
+    agent = WriterAgent(runtime=runtime)
+    plan = _director_artifact()
+    plan.scene_beats = [
+        SceneBeat(order=1, location="办公室", action="林照加班结束", result="同事一起下楼"),
+        SceneBeat(order=2, location="灵堂", action="与同事守灵", result="静守天明"),
+    ]
+    request = _writer_request(
+        genre="urban", director_artifact=plan, enabled_skill_ids=packs, enabled_skill_module_ids=modules,
+        project_title="未公开的书名", rewrite_guidance=guidance,
+        revision_source_body="同学问要不要联网融梗，老师说今天不用联网。",
+    )
+    build_writer_prompt(request)
+    agent.run(request, draft_body="已有的稿子。")
+    assert not sent and not dictionary_requests
+    agent.run(request)
+    prompt = runtime.requests[0].prompt
+    assert request.revision_source_body in prompt
+    assert len(sent) == int(expected)
+    assert sorted(dictionary_requests) == (sorted([geng8.MONTH_URL, geng8.RSS_URL]) if expected else [])
+    assert ("## 联网融梗参考" in prompt) == expected
+    if expected:
+        assert "未公开的书名" not in sent[0]["query"] and "林照" not in sent[0]["query"]
+        assert prompt.count(source["url"]) == 1
+        assert "https://example.org/news" not in prompt
+        assert "https://example.org/campus" not in prompt
+        assert source["content"] in prompt and source["published_date"] in prompt
+        reference = json.loads(next(line for line in prompt.splitlines() if line.startswith('[{"标题"')))[0]
+        assert "办公室" in reference["对应场景"] and "灵堂" not in reference["对应场景"]
+
+
+@pytest.mark.parametrize("failure", ["no_key", "timeout", "empty"])
+def test_slang_search_can_finish_a_draft_without_sources(monkeypatch, failure):
+    def unavailable(request, timeout):
+        if request.get_method() == "GET":
+            raise TimeoutError()
+        assert failure != "no_key"
+        if failure == "timeout":
+            raise TimeoutError()
+        return BytesIO(b'{"results":[]}')
+
+    monkeypatch.setenv("TAVILY_API_KEY", "" if failure == "no_key" else "test-key")
+    monkeypatch.setattr("urllib.request.urlopen", unavailable)
+    runtime = _RecordingRuntime(responses=["他赶上了电梯。"])
+    plan = _director_artifact()
+    plan.scene_beats[0].location = "办公室"
+    result = WriterAgent(runtime=runtime).run(_writer_request(director_artifact=plan, writing_guidance="联网融梗"))
+    assert result.body == "他赶上了电梯。"
+    assert "没有可用的联网资料" in runtime.requests[0].prompt
+
+
+@pytest.fixture
+def geng8_site(monkeypatch):
+    pages = {
+        geng8.MONTH_URL: """
+            <a class="rk-row is-1" href="/word/banwei.html"><span class="rk-word">班味</span>
+              <span class="rk-cat">职场打工</span></a>
+            <a class="rk-row" href="/word/moyu.html"><span class="rk-word">摸鱼假释</span>
+              <span class="rk-cat">职场打工</span></a>
+            <a class="rk-row" href="/word/kskbl.html"><span class="rk-word">kskbl</span>
+              <span class="rk-cat">游戏电竞</span></a>
+        """,
+        geng8.RSS_URL: """<rss><channel>
+            <item><title>摸鱼假释</title><link>https://www.geng8.com/word/moyu.html</link>
+              <category>职场打工</category><description>打工人自嘲上班时偷闲片刻。</description>
+              <pubDate>Tue, 01 Dec 2026 13:11:27 +0800</pubDate></item>
+            <item><title>班牢</title><link>https://www.geng8.com/word/banlao.html</link>
+              <category>职场打工</category><description>把离不开的工位说成牢房。</description></item>
+        </channel></rss>""",
+        "https://www.geng8.com/word/banwei.html": '<meta name="description" content="同事用来调侃下班后仍像在上班的状态。">',
+    }
+    calls = []
+
+    def open_page(request, timeout):
+        assert request.get_method() == "GET" and request.data is None
+        calls.append(request.full_url)
+        return BytesIO(pages[request.full_url].encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", open_page)
+    geng8._read_index.cache_clear()
+    yield pages, calls
+    geng8._read_index.cache_clear()
+
+
+@pytest.mark.parametrize(("failed_source", "expected_words"), [
+    (None, {"班味", "摸鱼假释", "班牢"}),
+    (geng8.RSS_URL, {"班味"}),
+    (geng8.MONTH_URL, {"摸鱼假释", "班牢"}),
+])
+def test_writer_gets_scene_matched_dictionary_definitions_without_a_key(
+    geng8_site, monkeypatch, failed_source, expected_words,
+):
+    pages, calls = geng8_site
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    if failed_source:
+        pages[failed_source] = "<html>暂不可用"
+    pages["https://www.geng8.com/word/moyu.html"] = "<html>词条暂不可用</html>"
+    plan = _director_artifact()
+    plan.scene_beats[0].location = "夜班办公室"
+    plan.scene_beats[0].emotional_turn = "加班结束，两位同事打趣对方。"
+    plan.scene_beats.append(SceneBeat(order=2, location="灵堂", action="同事们赶去守灵", result="安静地送别老人"))
+    runtime = _RecordingRuntime(responses=["他把工牌收进包里。"])
+    WriterAgent(runtime=runtime).run(_writer_request(director_artifact=plan, writing_guidance="联网融梗"))
+
+    prompt = runtime.requests[0].prompt
+    references = json.loads(next(line for line in prompt.splitlines() if line.startswith('[{"词条"')))
+    assert {ref["词条"] for ref in references} == expected_words
+    assert all(ref["释义摘录"] for ref in references)
+    assert all("办公室" in ref["对应场景"] and "守灵" not in ref["对应场景"] for ref in references)
+    assert geng8.MONTH_URL in calls and geng8.RSS_URL in calls
+    assert not any("kskbl" in url for url in calls)
+    assert "本章可以完全不用梗" in prompt
+    if failed_source is None:
+        shared = next(ref for ref in references if ref["词条"] == "摸鱼假释")
+        assert shared["来源"] == "梗吧词典 · 月榜第2位、RSS 新收录"
+        assert "01 Dec 2026" in shared["RSS 收录日期"]
+        assert prompt.count(shared["网址"]) == 1
+        assert "仍像在上班" in prompt
+
+
+@pytest.mark.parametrize("offline", [False, True])
+@pytest.mark.parametrize(("scene", "expected_calls"), [
+    (SceneBeat(order=1, location="灵堂", action="同事们守灵", result="静守天明"), []),
+    (SceneBeat(order=1, location="山径", action="辨认岩层", result="记下坡度"), [geng8.MONTH_URL, geng8.RSS_URL]),
+])
+def test_writer_skips_unrelated_terms_even_for_a_modern_genre(geng8_site, monkeypatch, scene, expected_calls, offline):
+    pages, calls = geng8_site
+    if offline:
+        pages[geng8.MONTH_URL] = pages[geng8.RSS_URL] = ""
+    monkeypatch.setenv("TAVILY_API_KEY", "unused-backup")
+    plan = _director_artifact()
+    plan.scene_beats = [scene]
+    runtime = _RecordingRuntime(responses=["他陪祖父坐到天明。"])
+    WriterAgent(runtime=runtime).run(_writer_request(genre="urban", director_artifact=plan, writing_guidance="联网融梗"))
+    prompt = runtime.requests[0].prompt
+    assert sorted(calls) == sorted(expected_calls)
+    assert "本章不加梗" in prompt and "班牢" not in prompt
 
 
 def test_writer_prompt_explains_character_count_and_plans_below_ceiling() -> None:
@@ -517,7 +692,8 @@ def test_writer_prompt_renders_outline_execution_contract() -> None:
     )
 
     prompt = runtime.requests[0].prompt
-    assert "## 上游章节执行合同" in prompt
+    assert prompt.count("## 上游章节执行合同") == 1
+    assert prompt.count("目标状态变化：获得通行令") == 1
     assert "开场承接：接住上章门外脚步" in prompt
     assert "本章收益：拿到通行令" in prompt
     assert "本章代价：暴露行踪" in prompt

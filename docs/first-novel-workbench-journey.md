@@ -21,18 +21,14 @@ Open <http://127.0.0.1:3000>. The API runs at <http://127.0.0.1:8000>. Use a new
 
 ## Click through the workflow
 
-1. Open **作品** and choose **新建小说**. Select a novel type, provide a title and premise, then create the project.
-2. On **开篇设定**, review and select an opening direction.
-3. Open **开书构建** from the project navigation. Choose **启用完整开局图**, then **继续构建** until the formal Opening Graph has published the initial three-chapter window.
-4. Choose **补齐首卷细纲任务**, then **继续构建** until the complete first-volume detail and execution handoff are published. Do not use the legacy Outline generation buttons for an Opening Graph project.
-5. Open **正文** and choose **生成下一章**. The job leaves a pending candidate; it does not write an accepted chapter.
-6. Read the full candidate and the recorded Canon/consistency review, then choose **确认提交** only when it is ready. A hard Canon blocker remains non-bypassable. Repeat generation and confirmation one chapter at a time through the confirmed volume boundary.
-7. At the confirmed volume boundary, follow the page's **开书构建** link. Choose **扩展下一卷细纲任务**, then **继续构建** until the new complete volume is published.
-8. Return to **正文** and generate and review the next-volume candidates in sequence.
+1. Open **作品 → 新建小说**. Choose **按现有想法试写** to enter the first scene’s goal, obstacle, and outcome. **生成首章候选** uses the normal writing and review workflow and does not need volume outlines. Discarding it leaves chapter count and Canon unchanged. Use **续写已有小说** for an existing manuscript.
+2. For a fully planned book, choose **从灵感开书**, select a direction and continue on **开书准备**. **开始准备故事** activates the Opening Graph. Continue until the initial chapter plans are published. The writer can use a published chapter while later chapters in its volume are still unplanned.
+3. Open **章节写作**, generate the next candidate, read it and its review, then revise, discard, or explicitly confirm. Confirmation records prose and Canon. Use **以后按此写** to save guidance for future generations; the current chapter rewrite has its own guidance.
+4. Once the last published plan is consumed, return to **开书准备** to plan the rest of the volume or the next volume. At a volume boundary, review the confirmed closing chapter, resolved and open threads, and the upcoming volume’s goal and intended payoff. Previously confirmed chapters keep their planning version and receipts. Use the existing ending plan to finish the book.
 
 ## Page acceptance evidence
 
-The Playwright journey covers project creation, Opening Graph planning, candidate generation and confirmation, and the next-volume handoff. Its browser API is stubbed with synthetic project state; backend fake-engine tests separately exercise the generation and confirmation routes. The image below is the synthetic candidate review page captured by that browser test.
+The live API Playwright suite uses isolated projects and a synthetic model to exercise creation, first-chapter trials, formal planning, human confirmation and volume changes. The API tests also edit a trial draft, review the new version and confirm it. The screenshot shows a synthetic review fixture.
 
 ![Synthetic candidate review page showing the complete candidate body, writing warning, Canon snapshot and entity preflight](images/first-novel-candidate-review.png)
 
@@ -44,4 +40,4 @@ The Playwright journey covers project creation, Opening Graph planning, candidat
 - If planning inputs or graph revisions change, return to **开书构建**, resolve the reported conflict, and rebuild or synchronize before generating more prose.
 - A failed generation job should be terminal and leave the candidate/project state available for retry; use the job log for its actionable error.
 
-The default first volume may contain many chapters. Cross-volume extension is intentionally available only after every chapter in that volume has been confirmed.
+At a true volume boundary, planning the next volume requires all chapters in the current volume to have been confirmed.

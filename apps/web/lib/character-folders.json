@@ -1,0 +1,9 @@
+[
+  { "id": "protagonist", "title": "主角", "matches": ["protagonist"] },
+  { "id": "antagonist", "title": "反派", "matches": ["stage_antagonist", "long_term_antagonist"], "legacy": ["early_antagonist"] },
+  { "id": "love-interest", "title": "感情线", "matches": ["love_interest"] },
+  { "id": "major", "title": "重要配角", "matches": ["core", "major"], "legacy": ["major_supporting"] },
+  { "id": "supporting", "title": "配角", "matches": ["supporting"] },
+  { "id": "minor", "title": "次要角色", "matches": ["minor"] },
+  { "id": "unfiled", "title": "待分类", "matches": ["unknown"] }
+]

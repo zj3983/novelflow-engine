@@ -26,6 +26,40 @@ from packages.story_core.story_core_card import (
 )
 
 
+def prepare_opening_trial(store, *, goal: str, obstacle: str, payoff: str):
+    """Save a first scene without publishing prose, a volume, or Canon."""
+    from packages.story_core.elastic_outline import validate_outline_for_project
+    from packages.story_core.opening_build import runtime
+    from packages.story_core.outline_markdown_sync import export_outline_to_markdown
+    from packages.story_core.persistence.project_locking import project_update_lock
+
+    with project_update_lock(store.root):
+        runtime.assert_unwritten(store)
+        runtime.reject_legacy_generation(store)
+        if any(candidate.status == "pending" for candidate in store.candidate_store.list(chapter_number=1)):
+            raise ValueError("candidate_pending_confirmation")
+        outline = dict(store.project_outline())
+        outline.pop("source", None)
+        chapters = outline["chapters"]
+        chapter = next((item for item in chapters if item["chapter_number"] == 1), None)
+        if chapter is None:
+            chapter = {"chapter_number": 1, "title": "第一章"}
+            chapters.insert(0, chapter)
+        chapter.update(goal=goal, obstacle=obstacle, payoff=payoff)
+        if chapter.get("core_conflict"):
+            chapter["core_conflict"] = obstacle
+        if chapter.get("gain"):
+            chapter["gain"] = payoff
+        normalized = validate_outline_for_project(outline, current_chapter=0)
+        scene = {"goal": goal, "obstacle": obstacle, "payoff": payoff}
+        store.snapshot_store.replace_json_transaction({
+            store.webnovel_dir / "outline.json": normalized,
+            store.webnovel_dir / "opening_trial.json": scene,
+        })
+        export_outline_to_markdown(store.root, normalized)
+        return scene
+
+
 class OpeningSetupStoreMixin:
     """Opening-direction and story-core persistence for file projects."""
 
@@ -82,11 +116,25 @@ class OpeningSetupStoreMixin:
         )
         selected_id = str((candidates or {}).get("selected_id") or "")
         pipeline_stage = str(project.get("pipeline_stage") or "idea_pending")
-        next_page = (
-            "outline" if selected_id or pipeline_stage == "outlining" else "setup"
-        )
+        from packages.story_core.opening_build import execution, runtime
+
+        brief = self.opening_brief()
+        current = int(self.persisted_state().get("current_chapter") or 0)
+        target = current + 1
+        pending = max((item for item in self.candidate_store.summaries() if item["chapter_number"] == target
+                       and item["status"] == "pending"), key=lambda item: item["created_at"], default=None)
+        if pending:
+            next_page = f"write?chapter={target}&candidate={quote(pending['candidate_id'], safe='')}"
+        elif runtime.enabled(self):
+            next_page = "write" if execution.writing_workflow(self, target)["next_action"] == "generate_prose" else "build"
+        elif current:
+            next_page = "write"
+        elif brief.get("mode") == "trial" or (self.webnovel_dir / "opening_trial.json").is_file():
+            next_page = "write" if (self.webnovel_dir / "opening_trial.json").is_file() else "trial"
+        else:
+            next_page = "build" if selected_id or pipeline_stage == "outlining" else "setup"
         return {
-            "brief": self.opening_brief(),
+            "brief": brief,
             "directions": list((candidates or {}).get("directions") or []),
             "selected_id": selected_id,
             "pipeline_stage": pipeline_stage,

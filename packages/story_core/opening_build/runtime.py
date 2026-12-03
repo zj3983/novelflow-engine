@@ -154,7 +154,7 @@ def author_input(store):
     return {
         "title": project.get("title", ""), "seed_outline": project.get("seed_outline", ""),
         "author_constraints": project.get("author_constraints", []),
-        **{key: project[key] for key in ("target_words", "target_chapter_words")
+        **{key: project[key] for key in ("target_words", "target_chapter_words", "publication_platform_id", "reader_channel_id")
            if project.get(key) is not None},
         "current_focus": project.get("current_focus", ""),
         "genre_plugin_ids": (project.get("world_blueprint") or {}).get("genre_plugin_ids", []),
@@ -387,7 +387,7 @@ def extend_next_volume(store, expected_graph_revision):
         plan = canonical_plan(store).outline
         if current != config["chapter_count"]:
             raise ValueError("opening_volume_boundary_required")
-        next_arc = next((arc for arc in plan.arcs if arc.start_chapter == current + 1), None)
+        next_arc = next((arc for arc in plan.arcs if arc.start_chapter <= current + 1 <= arc.end_chapter), None)
         if next_arc is None:
             raise ValueError("opening_next_volume_missing")
         target = next_arc.end_chapter
@@ -489,6 +489,13 @@ def validators_for(store, project):
                 elif task_id in {"character_seeds", "detailed_characters"}:
                     cards = parsed.character_seeds if task_id == "character_seeds" else parsed.characters
                     names = [card.name for card in cards]
+                    if task_id == "character_seeds":
+                        for card in cards:
+                            if card.character_tier != "protagonist" and not 1 <= card.first_appearance <= CHAPTER_COUNT:
+                                continue
+                            if (not card.immediate_goal.strip() or
+                                    any(value.strip() in {"待查", "待定", "待补充"} for value in (card.motivation, card.immediate_goal))):
+                                raise ValueError(f"opening_character_goal_missing:{card.name}")
                     if len(names) != len(set(names)):
                         raise ValueError("duplicate_character_name")
                     if not {"protagonist", "stage_antagonist", "long_term_antagonist"}.issubset({card.character_tier for card in cards}):
@@ -505,8 +512,12 @@ def validators_for(store, project):
                     if any(edge.source not in names or edge.target not in names or edge.source == edge.target for edge in parsed.relationships):
                         raise ValueError("relationship_unknown_character")
                 elif task_id == "volume_plan":
-                    validate_volume_structure(parsed.arcs, core_ending_chapter=_artifact(store, "book_outline")["overall"]["core_ending_chapter"])
+                    validate_volume_structure(parsed.arcs, core_ending_chapter=_artifact(store, "book_outline")["overall"]["core_ending_chapter"], require_story_nodes=False)
                 elif task_id == "book_outline":
+                    if parsed.overall.core_ending_chapter < CHAPTER_COUNT:
+                        raise ValueError("opening_ending_before_initial_chapters")
+                    if 0 < parsed.overall.planned_length < parsed.overall.core_ending_chapter:
+                        raise ValueError("opening_planned_length_before_ending")
                     for field in ("story", "theme_statement", "foreground_story", "background_story", "book_objective", "ending_image", "protagonist_goal", "main_conflict", "growth_path", "ending_direction"):
                         if not getattr(parsed.overall, field).strip():
                             raise ValueError(f"missing_overall_field:{field}")

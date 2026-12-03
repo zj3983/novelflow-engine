@@ -112,9 +112,7 @@ test("live API: create, plan, preserve blocked candidate, confirm once, refresh,
   await page.getByRole("button", { name: "生成故事方向" }).click();
   await page.getByRole("radio", { name: /雨夜遗嘱/ }).check();
   await page.getByRole("button", { name: "采用这个方向" }).click();
-  await expect(page).toHaveURL(new RegExp(`${encodeURIComponent(projectId)}/outline$`));
-
-  await page.goto(`/projects/${encodeURIComponent(projectId)}/build`);
+  await expect(page).toHaveURL(new RegExp(`${encodeURIComponent(projectId)}/build$`));
   await expect(page.getByRole("heading", { name: "准备故事", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "开始准备故事" }).click();
   await expect(page.getByRole("button", { name: "生成规划", exact: true })).toBeVisible();
@@ -128,7 +126,7 @@ test("live API: create, plan, preserve blocked candidate, confirm once, refresh,
 
   await page.getByRole("button", { name: "生成第一章" }).click();
   const blockedCandidate = await waitForCandidate(page, 1);
-  await expect(blockedCandidate).toContainText("正文与已确认的故事事实存在冲突");
+  await expect(blockedCandidate).toContainText("遗嘱日期与已确认时间线冲突");
   await expect(page.locator("main")).not.toContainText(/canon|artifact|revision|preflight|raw JSON|validation_failed/i);
 
   const beforeConfirmation = await browserGetJson(page, `${projectPrefix}/candidates?chapter_number=1`);
@@ -152,18 +150,18 @@ test("live API: create, plan, preserve blocked candidate, confirm once, refresh,
   await page.goto(`/projects/${encodeURIComponent(projectId)}/write?chapter=1`);
   await page.reload();
   const recoveredCandidate = await waitForCandidate(page, 1);
-  await expect(recoveredCandidate).toContainText("正文与已确认的故事事实存在冲突");
+  await expect(recoveredCandidate).toContainText("遗嘱日期与已确认时间线冲突");
   await recoveredCandidate.getByRole("button", { name: "丢弃候选稿" }).click();
   await expect(page.getByLabel("候选稿", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "生成第一章" }).click();
 
   const cleanCandidate = await waitForCandidate(page, 1);
-  await expect(cleanCandidate).not.toContainText("合成 Canon blocker");
+  await expect(cleanCandidate).not.toContainText("遗嘱日期与已确认时间线冲突");
   const generatedOnce = await browserGetJson(page, `${projectPrefix}/candidates?chapter_number=1`);
   const cleanId = generatedOnce.body.items.find((item: any) => item.status === "pending")?.candidate_id;
   expect(cleanId).toBeTruthy();
   const confirmedResponse = page.waitForResponse((response) =>
-    response.url().endsWith("/product/actions")
+    new URL(response.url()).pathname.endsWith(`/candidates/${cleanId}/confirm`)
       && response.request().method() === "POST",
   );
   await cleanCandidate.getByRole("button", { name: "确认提交" }).click();
@@ -188,8 +186,8 @@ test("live API: create, plan, preserve blocked candidate, confirm once, refresh,
   await assertBrowserHitRealApi(settled, responses, "/file-projects", "POST", 201);
   await assertBrowserHitRealApi(settled, responses, "/product/actions", "POST", 200);
   await assertBrowserHitRealApi(settled, responses, "/product/build", "GET", 200);
-  await assertBrowserHitRealApi(settled, responses, "/product/write", "GET", 200);
-  expect(responses.some(item => /\/public-build|\/build-graph|\/candidates/.test(item.path))).toBe(false);
+  await assertBrowserHitRealApi(settled, responses, "/generation-jobs", "POST", 200);
+  await assertBrowserHitRealApi(settled, responses, `/candidates/${cleanId}/confirm`, "POST", 200);
 
   const syntheticEvents = readJsonLines(syntheticAuditLog);
   expect(syntheticEvents.some((item) => item.kind === "model" && item.task_id === "story_core")).toBe(true);
@@ -219,6 +217,7 @@ test("live API: cross-volume planning from a labeled synthetic confirmed-volume 
   expect(graph.status).toBe(200);
   expect(graph.body.opening_confirmed_through).toBe(50);
   expect(graph.body.opening_next_volume_available).toBe(true);
+  await expect(page.getByRole("region", { name: "卷末回顾" })).toContainText("第 50 章收束");
   await expect(page.getByRole("button", { name: "规划下一卷" })).toBeVisible();
 
   await page.getByRole("button", { name: "规划下一卷" }).click();
@@ -234,11 +233,40 @@ test("live API: cross-volume planning from a labeled synthetic confirmed-volume 
 
   await assertBrowserHitRealApi(settled, responses, "/product/actions", "POST", 200);
   await assertBrowserHitRealApi(settled, responses, "/product/build", "GET", 200);
-  await assertBrowserHitRealApi(settled, responses, "/product/write", "GET", 200);
+  await assertBrowserHitRealApi(settled, responses, "/generation-jobs", "POST", 200);
   await expect(page.locator("main")).not.toContainText(/artifact|revision|preflight|provenance|validation_failed/i);
   const syntheticEvents = readJsonLines(syntheticAuditLog);
   expect(syntheticEvents.some((item) => item.kind === "model" && item.task_id === "chapter_outline_51")).toBe(true);
   expect(syntheticEvents.some((item) => item.kind === "candidate" && item.chapter_number === 51 && !item.hard_blocked)).toBe(true);
   await test.info().attach("real-api-requests.jsonl", { path: apiRequestsLog, contentType: "application/x-ndjson" });
   await test.info().attach("synthetic-injection-audit.jsonl", { path: syntheticAuditLog, contentType: "application/x-ndjson" });
+});
+
+test("首章试写可放弃，后续要求能重读", async ({ page }) => {
+  test.setTimeout(100_000);
+  await page.goto("/projects/new");
+  await page.getByRole("tab", { name: "按现有想法试写" }).click();
+  await page.getByLabel("小说类型").selectOption("urban");
+  await page.getByRole("textbox", { name: /^小说名/ }).fill("夜班失物处");
+  await page.getByRole("button", { name: "填写首章设想" }).click();
+  await expect(page).toHaveURL(/\/trial$/);
+  const projectId = new URL(page.url()).pathname.split("/")[2];
+  const base = `${apiBaseURL}/file-projects/${projectId}`;
+  await page.getByLabel("谁想做成什么事？").fill("船工要找到失主");
+  await page.getByLabel("眼前有什么阻碍？").fill("两人交来相同的号码牌");
+  await page.getByLabel("这一章结束时，什么会改变？").fill("其中一人主动承认换过牌");
+  await page.getByRole("button", { name: "生成首章候选" }).click();
+  await expect(page).toHaveURL(/\/write\?chapter=1$/);
+  const draft = page.getByLabel("候选稿", { exact: true });
+  await expect(draft).toBeVisible({ timeout: 60_000 });
+  await draft.getByRole("button", { name: "丢弃候选稿" }).click();
+  await expect(draft).toHaveCount(0);
+  expect((await (await page.request.get(base)).json()).branches[0].current_chapter).toBe(0);
+  await page.getByText("以后按此写", { exact: true }).click();
+  await page.getByLabel("第 1 章起的写作要求").fill("让船工先观察，再问失主。");
+  await page.getByRole("button", { name: "保存后续要求" }).click();
+  await expect(page.getByText("已保存，从第 1 章的下次生成起生效。")).toBeVisible();
+  await page.reload();
+  await page.getByText("以后按此写", { exact: true }).click();
+  await expect(page.getByLabel("第 1 章起的写作要求")).toHaveValue("让船工先观察，再问失主。");
 });

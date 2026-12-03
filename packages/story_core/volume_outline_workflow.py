@@ -188,6 +188,10 @@ class VolumeOutlineWorkflowMixin:
                 "volume_id": str(closing_volume["id"]),
                 "volume_range": [int(closing_volume["start_chapter"]), int(closing_volume["end_chapter"])],
             }
+        from packages.story_core.opening_build import runtime as opening
+
+        formal = opening.enabled(self)
+        trial = target_chapter == 1 and current_chapter == 0 and not formal and (self.webnovel_dir / "opening_trial.json").is_file()
         volume = find_volume_for_chapter(outline.get("arcs", []), target_chapter)
         if volume is None:
             return {
@@ -195,7 +199,9 @@ class VolumeOutlineWorkflowMixin:
                 "target_chapter": target_chapter,
                 "status": "volume_missing",
                 "detail_status": "volume_missing",
-                "next_action": "design_next_volume",
+                "next_action": "generate_prose" if trial else "design_next_volume",
+                **({"first_volume": True} if not outline.get("arcs") else {}),
+                **({"trial": True} if trial else {}),
                 "volume_id": None,
                 "volume_range": None,
             }
@@ -237,18 +243,54 @@ class VolumeOutlineWorkflowMixin:
             "target_chapter": target_chapter,
             "status": status,
             "detail_status": detail_status,
-            "next_action": next_action,
+            "next_action": "generate_prose" if (formal or trial) and target_chapter in detailed else next_action,
+            **({"trial": True} if trial else {}),
             "volume_id": str(volume["id"]),
             "volume_range": [start, end],
         }
 
+    def confirmed_volume_review(self, next_chapter: int) -> dict[str, Any] | None:
+        state = self.persisted_state()
+        if next_chapter <= 1 or state.get("current_chapter") != next_chapter - 1:
+            return None
+        arcs = self.project_outline()["arcs"]
+        previous = next((arc for arc in arcs if arc["end_chapter"] == next_chapter - 1), None)
+        if previous is None:
+            return None
+        previous_start = previous["start_chapter"]
+        upcoming = next((arc for arc in arcs if arc["start_chapter"] == next_chapter), {})
+        summaries = [item for item in state.get("chapter_summaries", [])
+                     if previous_start <= item["chapter_number"] < next_chapter]
+        last_chapter = self.snapshot_store.read_json(
+            self.story_system_dir / "chapters" / f"{next_chapter - 1:04d}.json", {}
+        )
+        closing = last_chapter.get("chapter_summary") or {}
+        ledger = self.foreshadowing_ledger()
+        resolved = list(dict.fromkeys([
+            *(thread for item in [*summaries, closing] for thread in item.get("resolved_threads", []) if thread),
+            *(item.text for item in ledger if item.status == "resolved"
+              and previous_start <= (item.resolved_chapter or 0) < next_chapter),
+        ]))
+        return {
+            "last_chapter": next_chapter - 1,
+            "closing": closing.get("summary") or "",
+            "resolved": resolved,
+            "open_threads": list(dict.fromkeys([
+                *(item.text for item in ledger if item.status in {"open", "reinforced"}),
+                *(thread for thread in closing.get("unresolved_threads", []) if thread and thread not in resolved),
+            ])),
+            "next_title": upcoming.get("title", ""),
+            "next_goal": upcoming.get("goal", ""),
+            "next_payoff": upcoming.get("payoff", ""),
+        }
+
     def require_volume_detail_for_prose(self, target_chapter: int) -> dict[str, Any]:
-        """Require a complete volume detail outline before any prose model call."""
+        """Use the published chapter for formal openings and the volume plan for legacy projects."""
 
         workflow = self.volume_workflow_status(target_chapter)
         status = str(workflow.get("status") or "")
         volume_id = str(workflow.get("volume_id") or "").strip()
-        if status == "detail_complete":
+        if workflow["next_action"] == "generate_prose":
             return workflow
         if status == "ending_reached":
             raise ValueError("ending_chapter_reached")

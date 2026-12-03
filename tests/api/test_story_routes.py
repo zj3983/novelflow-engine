@@ -4301,6 +4301,55 @@ def test_rename_preserves_chapter_history():
     assert after["current_chapter"] == before["current_chapter"]
 
 
+def test_character_files_follow_saved_roles_and_preserve_author_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_FILE_PROJECTS_DIR", str(tmp_path))
+    root = tmp_path / "p-folders"
+    _make_file_project(root, project_id=root.name, state={
+        "genre": "修仙", "characters": [{"name": "玄渊真人", "role": "配角"}],
+    })
+    project_path = root / ".webnovel/project.json"
+    project = json.loads(project_path.read_text(encoding="utf-8"))
+    project["character_profiles"] = [
+        {"name": "林修", "role": "protagonist"},
+        {"name": "玄渊真人", "role": "配角", "importance": "major", "narrative_function": "stage_antagonist"},
+        {"name": "王管事", "role": "early_antagonist", "importance": "supporting", "narrative_function": "other"},
+        {"name": "萧云舟", "role": "major_supporting", "importance": "supporting", "narrative_function": "other"},
+    ]
+    project_path.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
+    before_sync = {path: path.read_bytes() for path in (root / ".webnovel").glob("*.json")}
+    base = "/file-projects/file:p-folders"
+    sync = f"{base}/character-files/sync"
+    assert client.get(f"{base}/characters").json()[0]["narrative_function"] == "stage_antagonist"
+    assert client.post(sync).json() == {"directory": "设定集/人物卡", "count": 4, "preserved": []}
+    assert {path: path.read_bytes() for path in before_sync} == before_sync
+    library = root / "设定集/人物卡"
+    protagonist = library / "主角/林修.md"
+    enemy = library / "反派/玄渊真人.md"
+    assert enemy.is_file() and protagonist.is_file()
+    assert (library / "反派/王管事.md").is_file()
+    assert (library / "重要配角/萧云舟.md").is_file()
+    assert "性格与动机" not in enemy.read_text(encoding="utf-8")
+    first_write = enemy.stat().st_mtime_ns
+    assert client.post(sync).json()["count"] == 4
+    assert enemy.stat().st_mtime_ns == first_write
+
+    response = client.put(f"{base}/characters/林修", json={"identity_profile": {"occupation": "炼器师"}})
+    assert response.status_code == 200
+    assert client.put(f"{base}/characters/玄渊真人", json={"narrative_function": "mentor"}).status_code == 200
+    assert client.post(sync).json()["preserved"] == []
+    moved = library / "重要配角/玄渊真人.md"
+    assert moved.is_file() and not enemy.exists()
+    assert "炼器师" in protagonist.read_text(encoding="utf-8")
+
+    with moved.open("a", encoding="utf-8") as handle:
+        handle.write("作者手记：此处另有伏笔。")
+    manual = moved.read_bytes()
+    assert client.post(sync).json() == {
+        "directory": "设定集/人物卡", "count": 3, "preserved": ["重要配角/玄渊真人.md"],
+    }
+    assert moved.read_bytes() == manual
+
+
 def test_file_project_character_routes_read_update_and_complete(monkeypatch):
     class FakeStore:
         def __init__(self):
@@ -4335,38 +4384,9 @@ def test_file_project_character_routes_read_update_and_complete(monkeypatch):
 
 
 def test_update_file_project_route_preserves_game_title_in_patch(monkeypatch, tmp_path):
-    class FakeStore:
-        def __init__(self):
-            self.root = tmp_path / "p-test"
-            self.saved_project = {
-                "project_id": "p-test",
-                "title": "作品标题",
-                "active_story_id": "s-test",
-            }
-            self.received_patch = None
-
-        def update_project(self, patch):
-            self.received_patch = patch
-            self.saved_project.update(patch)
-            return self.saved_project
-
-        def project(self):
-            return self.saved_project
-
-        def state(self):
-            return {"story_id": "s-test", "current_chapter": 0}
-
-        def persisted_state(self):
-            return self.state()
-
-        def summary(self):
-            return {"current_chapter": 0, "title": "作品标题"}
-
-        def publishing_assets(self):
-            return {"schema_version": "publishing-assets/v1", "synopsis": None, "cover": None}
-
-    store = FakeStore()
-    monkeypatch.setattr(file_projects, "_store_for", lambda project_id: store)
+    root = tmp_path / "p-test"
+    _make_file_project(root, project_id="p-test")
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_FILE_PROJECTS_DIR", str(tmp_path))
 
     response = client.put(
         "/file-projects/file:p-test",
@@ -4374,7 +4394,10 @@ def test_update_file_project_route_preserves_game_title_in_patch(monkeypatch, tm
     )
 
     assert response.status_code == 200
-    assert store.received_patch == {"game_title": "神域"}
+    saved = json.loads((root / ".webnovel" / "project.json").read_text(encoding="utf-8"))
+    assert saved["game_title"] == "神域"
+    assert saved["title"] == "File API Novel"
+    assert response.json()["writing_resume"] is None
 
 
 def test_file_project_character_routes_return_404_for_unknown_character(monkeypatch):

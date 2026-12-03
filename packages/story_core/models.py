@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 from packages.story_core.character_profiles import (
     BackgroundProfile,
     CharacterImportance,
@@ -693,6 +694,8 @@ class StoryState(BaseModel):
 class NovelProject(BaseModel):
     """Top-level novel project that owns one or more story branches."""
 
+    publication_platform_id: PublicationPlatformId | None = Field(default=None, exclude_if=lambda value: value is None)
+    reader_channel_id: ReaderChannelId | None = Field(default=None, exclude_if=lambda value: value is None)
     project_id: str
     title: str
     source_path: str = ""

@@ -1,11 +1,13 @@
 ﻿"use client";
 
 import { useMemo, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 
 import { PageHeader } from "../../../../components/ws/PageHeader";
 import { useProjectWorkspace } from "../../../../components/ws/ProjectWorkspaceProvider";
 import {
   completeFileProjectCharacterPortrait,
+  syncFileProjectCharacterFiles,
   updateFileProjectCharacter,
   type CharacterImportance,
   type CharacterNarrativeFunction,
@@ -15,7 +17,8 @@ import {
   type ImportedRelationshipEdge,
 } from "../../../../lib/api";
 import { isGameWebnovel, mergeCharacters, stateRows, type DisplayCharacter } from "../../../../lib/worldDisplay";
-import { CharacterGroupSection, CharacterSummaryCard, type CharacterGroup, type CharacterWorkspaceCharacter } from "../../../../components/ws/CharacterWorkspaceCards";
+import { CharacterFolderBrowser, CharacterGroupSection, CharacterSummaryCard, type CharacterWorkspaceCharacter } from "../../../../components/ws/CharacterWorkspaceCards";
+import folderDefinitions from "../../../../lib/character-folders.json";
 
 function characterCardBadge(state: string | undefined): string {
   if (state === "proposed") return "待出场卡";
@@ -36,6 +39,8 @@ function characterRoleLabel(role: string | undefined): string {
     supporting: "配角",
     recurring: "常驻配角",
     "recurring npc": "常驻配角",
+    "early antagonist": "前期反派",
+    "major supporting": "重要配角",
     "stage antagonist": "阶段反派",
     "long term antagonist": "长期反派",
   };
@@ -134,6 +139,15 @@ function workspaceImportanceGroupOf(character: CharacterWorkspaceCharacter): Wor
     if (legacy === "long_term_antagonist") return "core";
   }
   return "unknown";
+}
+
+function characterFolderOf(character: CharacterWorkspaceCharacter) {
+  const narrative = workspaceNarrativeFunctionOf(character);
+  const importance = workspaceImportanceGroupOf(character);
+  const legacy = narrative === "other" && (importance === "supporting" || importance === "unknown")
+    ? taxonomyToken(character.character_tier || character.role) : "";
+  return folderDefinitions.find((folder) => folder.matches.includes(narrative)
+    || folder.matches.includes(importance) || folder.legacy?.includes(legacy))!;
 }
 
 function characterTaxonomy(character: DisplayCharacter): {
@@ -496,7 +510,7 @@ function TaxonomyEditor({
           ))}
         </select>
       </label>
-      <p className="ws-character-taxonomy-editor__hint">状态与完成度由档案内容自动计算，保存时不会覆盖。</p>
+      <p className="ws-character-taxonomy-editor__hint">保存到「设定集 / 人物卡 / {characterFolderOf(character).title}」</p>
     </div>
   );
 }
@@ -751,7 +765,12 @@ function CurrentStateSection({
 
 export default function CharactersPage() {
   const { project, story, error, encodedProjectId, projectId, refresh } = useProjectWorkspace();
-  const characters = mergeCharacters(project?.character_profiles, story?.characters) as CharacterWorkspaceCharacter[];
+  const router = useRouter();
+  const requestedFolder = useSearchParams()?.get("folder");
+  const activeFolder = folderDefinitions.find((folder) => folder.id === requestedFolder)?.id ?? "all";
+  const basePath = `/projects/${encodedProjectId}/characters`;
+  const characters = useMemo(() => mergeCharacters(project?.character_profiles, story?.characters), [project?.character_profiles, story?.characters]);
+  const [syncing, setSyncing] = useState(false);
   const [characterFilter, setCharacterFilter] = useState<CharacterFilter>("all");
   const [narrativeFunctionFilter, setNarrativeFunctionFilter] = useState<NarrativeFunctionFilter>("all");
   const [editingName, setEditingName] = useState<string | null>(null);
@@ -762,33 +781,39 @@ export default function CharactersPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedNames, setExpandedNames] = useState<Set<string>>(new Set());
 
-  const visibleCharacters = useMemo(() => characters.filter((character) => {
-    const taxonomy = characterTaxonomy(character);
-    const matchesPrimary = characterFilter === "all"
-      || workspaceImportanceGroupOf(character) === characterFilter
-      || taxonomy.status === characterFilter;
-    const matchesFunction = narrativeFunctionFilter === "all"
-      || workspaceNarrativeFunctionOf(character) === narrativeFunctionFilter;
-    return matchesCharacterSearch(character, searchQuery) && matchesPrimary && matchesFunction;
-  }), [characters, characterFilter, narrativeFunctionFilter, searchQuery]);
+  const folders = useMemo(() => {
+    const groups = folderDefinitions.map(({ id, title }) => ({
+      key: id, title, protagonist: id === "protagonist", characters: [] as CharacterWorkspaceCharacter[],
+    }));
+    const byId = new Map(groups.map((group) => [group.key, group]));
+    for (const character of characters) byId.get(characterFolderOf(character).id)!.characters.push(character);
+    return groups.filter((group) => group.characters.length || group.key === activeFolder);
+  }, [characters, activeFolder]);
+  const characterGroups = folders.filter((group) => activeFolder === "all" || group.key === activeFolder)
+    .map((group) => ({
+      ...group,
+      characters: group.characters.filter((character) => {
+        const { importance, narrativeFunction, status } = characterTaxonomy(character);
+        return matchesCharacterSearch(character, searchQuery)
+          && (characterFilter === "all" || importance === characterFilter || status === characterFilter)
+          && (narrativeFunctionFilter === "all" || narrativeFunction === narrativeFunctionFilter);
+      }),
+    }))
+    .filter((group) => group.characters.length);
+  const visibleCount = characterGroups.reduce((count, group) => count + group.characters.length, 0);
 
-  const characterGroups = useMemo<CharacterGroup[]>(() => {
-    const protagonist = visibleCharacters.filter(workspaceIsProtagonist);
-    const grouped: CharacterGroup[] = protagonist.length > 0
-      ? [{ key: "protagonist", title: "主角", characters: protagonist, protagonist: true }]
-      : [];
-    (["core", "major", "supporting", "minor", "unknown"] as WorkspaceImportanceGroup[]).forEach((key) => {
-      const groupCharacters = visibleCharacters.filter((character) => (
-        !workspaceIsProtagonist(character) && workspaceImportanceGroupOf(character) === key
-      ));
-      if (groupCharacters.length > 0) grouped.push({
-        key,
-        title: WORKSPACE_IMPORTANCE_LABELS[key],
-        characters: groupCharacters,
-      });
-    });
-    return grouped;
-  }, [visibleCharacters]);
+  async function syncFiles(savedMessage = "") {
+    setSyncing(true);
+    try {
+      const { count, preserved } = await syncFileProjectCharacterFiles(projectId);
+      const kept = preserved.length ? ` 已保留手动文件：${preserved.join("、")}。` : "";
+      setMessage(`${savedMessage}已同步 ${count} 张角色卡到设定集。${kept}`);
+    } catch (syncError) {
+      setMessage(`${savedMessage}文件夹同步失败：${userFacingErrorMessage(syncError instanceof Error ? syncError.message : String(syncError))}`);
+    } finally {
+      setSyncing(false);
+    }
+  }
 
   const beginEdit = (character: CharacterWorkspaceCharacter) => {
     const gameStory = isGameWebnovel(project);
@@ -844,8 +869,11 @@ export default function CharactersPage() {
       setEditingName(null);
       setDraft(null);
       setStateDrafts({});
+      const nextFolder = characterFolderOf(draft).id;
+      if (activeFolder !== "all" && nextFolder !== activeFolder) router.replace(`${basePath}?folder=${nextFolder}`, { scroll: false });
       setMessage("角色卡已保存。");
       await refresh();
+      if (project?.storage_source === "file") await syncFiles("角色卡已保存。");
     } catch (saveError) {
       setMessage(`保存失败：${saveError instanceof Error ? saveError.message : String(saveError)}`);
     } finally {
@@ -860,6 +888,7 @@ export default function CharactersPage() {
       await completeFileProjectCharacterPortrait(projectId, character.name);
       setMessage(`${character.name} 的基础侧写已补全。`);
       await refresh();
+      if (project?.storage_source === "file") await syncFiles(`${character.name} 的基础侧写已补全。`);
     } catch (completeError) {
       setMessage(`补全失败：${completeError instanceof Error ? completeError.message : String(completeError)}`);
     } finally {
@@ -872,15 +901,16 @@ export default function CharactersPage() {
       <PageHeader
         crumbs={[{ label: "我的作品", href: "/projects" }, { label: project?.title || "作品", href: `/projects/${encodedProjectId}` }]}
         title="角色卡"
-        subtitle="只显示正文需要的关键信息。"
+        actions={project?.storage_source === "file" && characters.length > 0 ? (
+          <button type="button" className="ws-button" disabled={syncing || busy !== null} onClick={() => void syncFiles()}>
+            {syncing ? "正在同步…" : "同步到设定集"}
+          </button>
+        ) : undefined}
       />
       {error ? <div className="ws-card" style={{ borderColor: "var(--ws-danger)" }}><p className="ws-error-text">加载失败：{userFacingErrorMessage(error)}</p></div> : null}
-      {message ? <p className="ws-inline-message">{message}</p> : null}
+      {message ? <p className="ws-inline-message" role="status">{message}</p> : null}
 
-      <section className="ws-character-workspace" aria-labelledby="character-workspace-title">
-        <div className="ws-section-head">
-          <h2 className="ws-character-workspace__title" id="character-workspace-title">人物档案</h2>
-        </div>
+      <CharacterFolderBrowser groups={folders} activeFolder={activeFolder} basePath={basePath} total={characters.length}>
         <div className="ws-character-filters" aria-label="角色筛选">
           <label>
             <span>搜索人物</span>
@@ -902,7 +932,7 @@ export default function CharactersPage() {
               {Array.from(new Set(characters.map(workspaceNarrativeFunctionOf))).sort().map((value) => <option key={value} value={value}>{characterFilterLabel(value)}</option>)}
             </select>
           </label>
-          <p role="status">显示 {visibleCharacters.length} / {characters.length} 张角色卡</p>
+          <p role="status">显示 {visibleCount} / {characters.length} 张角色卡</p>
         </div>
         {characterGroups.length > 0 ? (
           characterGroups.map((group) => (
@@ -934,11 +964,14 @@ export default function CharactersPage() {
 
                 if (!showDetails) {
                   const groupImportance = workspaceImportanceGroupOf(character);
+                  const legacyTier = taxonomyToken(character.character_tier || character.role);
+                  const folder = characterFolderOf(character);
                   return <CharacterSummaryCard
                     key={character.name}
                     character={character}
                     importanceLabel={WORKSPACE_IMPORTANCE_LABELS[groupImportance]}
                     narrativeLabel={characterFilterLabel(workspaceNarrativeFunctionOf(character))}
+                    legacyRoleLabel={folder.legacy?.includes(legacyTier) ? characterRoleLabel(legacyTier) : undefined}
                     expanded={false}
                     busy={busy === character.name}
                     onToggle={() => setExpandedNames((current) => new Set(current).add(character.name))}
@@ -1013,7 +1046,7 @@ export default function CharactersPage() {
             {characters.length > 0 ? "当前筛选没有匹配的角色卡。" : "暂无角色档案。"}
           </p>
         )}
-      </section>
+      </CharacterFolderBrowser>
     </div>
   );
 }

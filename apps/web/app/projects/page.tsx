@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { writingResumeHref, writingResumeLabel } from "../../lib/project-candidate-api";
 import { Archive, RotateCcw, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
@@ -146,7 +147,7 @@ export default function ProjectsListPage() {
         subtitle="管理正在创作、已归档和已删除的小说。"
         actions={
           <div className="ws-action-row ws-action-row--flush">
-            {lastProject ? <Link href={projectHref(lastProject.project_id)} className="ws-btn">继续上次作品</Link> : null}
+            {lastProject ? <Link href={lastProject.writing_resume ? writingResumeHref(lastProject.project_id, lastProject.writing_resume) : projectHref(lastProject.project_id)} className="ws-btn">继续上次作品</Link> : null}
             <Link href="/projects/new" className="ws-btn ws-btn--primary">新建小说</Link>
           </div>
         }
@@ -181,7 +182,15 @@ export default function ProjectsListPage() {
                   <tr key={project.project_id}>
                     <td>{view === "trashed" ? <span className="ws-table__strong">{project.title}</span> : <Link href={projectHref(project.project_id)} className="ws-table__strong">{project.title}</Link>}</td>
                     <td><span className={status.badge}>{status.label}</span></td>
-                    <td>第 {project.current_chapter} 章</td>
+                    <td>{view === "active" && project.writing_resume ? (
+                      <>
+                        <span>已定稿至第 {project.current_chapter} 章</span>
+                        <br />
+                        <Link className="ws-text-link" href={writingResumeHref(project.project_id, project.writing_resume)}>
+                          {writingResumeLabel(project.writing_resume)}
+                        </Link>
+                      </>
+                    ) : <>第 {project.current_chapter} 章</>}</td>
                     <td className="ws-project-source">{project.storage_source ? SOURCE_LABEL[project.storage_source] : "数据库"}</td>
                     <td>
                       <div className="ws-project-row-actions">

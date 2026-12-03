@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import {
@@ -23,6 +23,7 @@ type UseContinuousGenerationOptions = {
   nextChapterNeedsOutline: boolean;
   volumeWorkflowStatus?: VolumeWorkflowResponse["status"];
   busy: boolean;
+  preserveCandidateView: boolean;
   refresh: (options?: { invalidateChapter?: boolean }) => Promise<unknown>;
 };
 
@@ -34,6 +35,7 @@ export function useContinuousGeneration({
   nextChapterNeedsOutline,
   volumeWorkflowStatus,
   busy,
+  preserveCandidateView,
   refresh,
 }: UseContinuousGenerationOptions) {
   const router = useRouter();
@@ -42,6 +44,11 @@ export function useContinuousGeneration({
   const [error, setError] = useState("");
   const [action, setAction] = useState<ContinuousAction>(null);
   const active = job?.status === "queued" || job?.status === "running" || job?.status === "stopping";
+  const preserveReading = useRef(preserveCandidateView);
+
+  useEffect(() => {
+    preserveReading.current = preserveCandidateView;
+  }, [preserveCandidateView]);
 
   useEffect(() => {
     let cancelled = false;
@@ -53,7 +60,7 @@ export function useContinuousGeneration({
       .then((current) => {
         if (cancelled) return;
         setJob(current);
-        if (!current) return;
+        if (!current || preserveReading.current) return;
         const lastChapter = current.completed_chapters.at(-1);
         if (current.status === "completed" && lastChapter) {
           router.replace(`/projects/${encodedProjectId}/write?chapter=${lastChapter}`);
@@ -81,7 +88,7 @@ export function useContinuousGeneration({
             return;
           }
           await refresh({ invalidateChapter: false });
-          if (cancelled) return;
+          if (cancelled || preserveReading.current) return;
           const lastChapter = current.completed_chapters.at(-1);
           if (current.status === "completed" && lastChapter) {
             router.replace(`/projects/${encodedProjectId}/write?chapter=${lastChapter}`);

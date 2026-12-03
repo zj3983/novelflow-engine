@@ -1411,7 +1411,7 @@ def test_generate_and_select_direction_only_updates_allowed_fields(creation_api,
 
     assert selected.status_code == 200
     assert selected.json()["selected_id"] == "direction-2"
-    assert selected.json()["next_path"].endswith("/outline")
+    assert selected.json()["next_path"].endswith("/build")
     persisted_project = json.loads(project_path.read_text(encoding="utf-8"))
     assert persisted_project == {
         **original_project,

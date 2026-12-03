@@ -313,6 +313,7 @@ export type GenerationJobResponse = {
   progress: string;
   steps: GenerationJobStep[];
   chapter_number: number | null;
+  candidate_id?: string | null;
   error: string;
   created_at: string;
   updated_at: string;
@@ -327,6 +328,7 @@ export type GenerationJobHistoryResponse = {
 
 export type CandidateDraft = {
   schema_version?: string;
+  operation?: "generate" | "regenerate";
   candidate_id: string;
   project_id: string;
   chapter_number: number;
@@ -336,6 +338,7 @@ export type CandidateDraft = {
   quality_report: Record<string, unknown>;
   revision_history: Record<string, unknown>[];
   submission_payload?: Record<string, unknown>;
+  review_binding?: { state?: string; parent?: string };
   status: "pending" | "confirmed" | "discarded" | string;
   created_at: string;
   confirmed_at: string;
@@ -1295,9 +1298,17 @@ export type ProjectSummary = {
   current_chapter: number;
   source_path: string;
   storage_source?: "sqlite" | "file";
+  writing_resume?: ProjectWritingResume | null;
   project_lifecycle?: ProjectLifecycle;
   archived_at?: string;
   trashed_at?: string;
+};
+
+export type ProjectWritingResume = {
+  kind: "pending" | "needs_review" | "generating" | "reviewing" | "interrupted" | "failed";
+  chapter_number: number;
+  candidate_id?: string;
+  job_id?: string;
 };
 
 export type ProjectResponse = {
@@ -1318,6 +1329,7 @@ export type ProjectResponse = {
   pipeline_stage?: ProjectPipelineStage;
   active_story_id: string;
   branches: StorySummary[];
+  writing_resume?: ProjectWritingResume | null;
   storage_source?: "sqlite" | "file";
   publishing_assets: PublishingAssets;
   project_lifecycle?: ProjectLifecycle;
@@ -1326,8 +1338,25 @@ export type ProjectResponse = {
   continuation?: { start_after_chapter: number } | null;
 };
 
+export type ReaderChannelId = "male" | "female";
+export type PublicationPlatform = {
+  id: string;
+  name: string;
+  description: string;
+  example: string;
+  reader_focus?: Record<ReaderChannelId, string>;
+  opening_chapters?: string[];
+};
+
+export async function fetchPublicationPlatforms(): Promise<PublicationPlatform[]> {
+  return await tryFetchJson(`${apiBase()}/publication-platforms`, { method: "GET" });
+}
+
 export type NewFileProjectRequest = {
-  mode: "blank" | "inspiration";
+  publication_platform_id?: string;
+  reader_channel_id?: ReaderChannelId;
+  target_chapter_words?: number;
+  mode: "blank" | "inspiration" | "trial";
   title: string;
   novel_type_id: string;
   idea: string;
@@ -1635,6 +1664,16 @@ export type VolumeWorkflowStatus =
   | "detail_partial"
   | "detail_complete";
 
+export type ConfirmedVolumeReview = {
+  last_chapter: number;
+  closing: string;
+  resolved: string[];
+  open_threads: string[];
+  next_title: string;
+  next_goal: string;
+  next_payoff: string;
+};
+
 export type VolumeWorkflowResponse = {
   schema_version: "volume-workflow/v1";
   target_chapter: number;
@@ -1644,7 +1683,12 @@ export type VolumeWorkflowResponse = {
     | "review_ending"
     | "design_next_volume"
     | "generate_volume_detail"
+    | "prepare_opening"
     | "generate_prose";
+  planning_page?: "build";
+  trial?: boolean;
+  first_volume?: boolean;
+  volume_review?: ConfirmedVolumeReview;
   volume_id: string | null;
   volume_range: [number, number] | null;
 };
@@ -1893,6 +1937,7 @@ export type CodexWritingPacket = {
 
 export type SkillPackModuleSummary = {
   module_id: string;
+  presentation?: { category: string; title: string; description: string } | null;
   title: string;
   description?: string;
   summary?: string;
@@ -2156,6 +2201,15 @@ export async function fetchFileProjectCharacters(projectId: string): Promise<Sto
   return (await tryFetchJson(`${apiBase()}/file-projects/${encodeURIComponent(projectId)}/characters`, {
     method: "GET",
   })) as StoryCharacter[];
+}
+
+type CharacterFileSyncResult = { directory: string; count: number; preserved: string[] };
+
+export async function syncFileProjectCharacterFiles(projectId: string): Promise<CharacterFileSyncResult> {
+  return await tryFetchJson(
+    `${apiBase()}/file-projects/${encodeURIComponent(projectId)}/character-files/sync`,
+    { method: "POST" },
+  ) as CharacterFileSyncResult;
 }
 
 export async function updateFileProjectCharacter(
@@ -3657,9 +3711,9 @@ export async function startGenerationJob(storyId: string, chapterDirectionId?: s
     ? `${fileProjectPath(storyId)}/generation-jobs`
     : `${apiBase()}/stories/${encodeURIComponent(storyId)}/generation-jobs`;
   const init: RequestInit = { method: "POST" };
-  if (isFileProjectId(storyId) && chapterDirectionId) {
+  if (isFileProjectId(storyId)) {
     init.headers = { "content-type": "application/json" };
-    init.body = JSON.stringify({ chapter_direction_id: chapterDirectionId });
+    init.body = JSON.stringify({ candidate_only: true, chapter_direction_id: chapterDirectionId });
   }
   return (await tryFetchJson(path, init)) as GenerationJobResponse;
 }

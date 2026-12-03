@@ -29,6 +29,7 @@ from typing import Any, Mapping
 
 from packages.story_core.continuity.snapshot import ChapterSnapshot
 from packages.story_core.continuity.store import ContinuityStore
+from packages.story_core.persistence.chapter_store import normalize_markdown_body
 from packages.story_core.persistence.snapshot_store import SnapshotStore
 
 
@@ -271,6 +272,7 @@ def build_chapter_snapshot(
     of the continuity delta so the workbench can render it without
     reopening the candidate file.
     """
+    body = normalize_markdown_body(body)
     return ChapterSnapshot(
         chapter_number=int(chapter_number),
         candidate_id=str(candidate_id),

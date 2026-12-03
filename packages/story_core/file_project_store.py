@@ -353,6 +353,16 @@ def _normalize_character_persistence_card(
     )
 
 
+def _inherit_profile_taxonomy(card: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    # Older chapter-state rows often contain a name and role only. Restore the
+    # saved classification before the runtime normalizer supplies defaults.
+    card = dict(card)
+    for key in ("character_tier", "importance", "narrative_function"):
+        if not card.get(key) and profile.get(key):
+            card[key] = profile[key]
+    return card
+
+
 _GAME_STATE_FIELDS = (
     "game_id",
     "level",
@@ -5086,20 +5096,8 @@ class FileProjectStore(
         return OpeningDirectionSet.model_validate(self._read_json(path, {})).model_dump(mode="json")
 
     def opening_setup(self) -> dict[str, Any]:
-        project = self.project()
-        candidates = self.opening_directions()
-        project_id = str(project.get("project_id") or self.root.name)
-        public_project_id = project_id if project_id.startswith("file:") else f"file:{project_id}"
-        selected_id = str((candidates or {}).get("selected_id") or "")
-        pipeline_stage = str(project.get("pipeline_stage") or "idea_pending")
-        next_page = "outline" if selected_id or pipeline_stage == "outlining" else "setup"
-        return {
-            "brief": self.opening_brief(),
-            "directions": list((candidates or {}).get("directions") or []),
-            "selected_id": selected_id,
-            "pipeline_stage": pipeline_stage,
-            "next_path": f"/projects/{quote(public_project_id, safe='')}/{next_page}",
-        }
+        from packages.story_core.opening_setup_store import OpeningSetupStoreMixin
+        return OpeningSetupStoreMixin.opening_setup(self)
 
     def _selected_opening_direction(self) -> dict[str, Any] | None:
         payload = self.opening_directions()
@@ -6473,7 +6471,7 @@ class FileProjectStore(
             None,
         )
         if current is None:
-            raise KeyError(f"character_not_found:{identifier}")
+            return self.update_character_profile(identifier, patch)
         canonical_name = str(current.get("name") or "").strip()
         if patch.get("name") and str(patch["name"]).strip() != canonical_name:
             raise ValueError("character_name_immutable")
@@ -6492,15 +6490,18 @@ class FileProjectStore(
             raw_cards.append(completed)
         else:
             raw_cards[raw_index] = self._merge_character_patch(raw_cards[raw_index], completed)
-        is_game_story = self._is_game_story_payload(self.project(), raw_state)
+        project = dict(self.project())
+        is_game_story = self._is_game_story_payload(project, raw_state)
+        project_cards = [dict(item) for item in project.get("character_profiles", []) if isinstance(item, dict)]
+        profiles_by_name = {card["name"]: card for card in project_cards if card.get("name")}
         raw_cards = [
-            _normalize_character_persistence_card(card, is_game_story=is_game_story)
+            _normalize_character_persistence_card(
+                _inherit_profile_taxonomy(card, profiles_by_name.get(card.get("name"), {})),
+                is_game_story=is_game_story,
+            )
             for card in raw_cards
         ]
         raw_state["characters"] = raw_cards
-
-        project = dict(self.project())
-        project_cards = [dict(item) for item in project.get("character_profiles", []) if isinstance(item, dict)]
         project_index = next(
             (index for index, item in enumerate(project_cards) if self._character_matches(item, canonical_name)),
             None,
@@ -6542,7 +6543,7 @@ class FileProjectStore(
     ) -> dict[str, Any]:
         sanitized = self._sanitize_story_state(state)
         additions: list[dict[str, Any]] = []
-        saved_characters = sanitized.get("characters") if isinstance(sanitized.get("characters"), list) else []
+        saved_characters = list(sanitized["characters"]) if isinstance(sanitized.get("characters"), list) else []
         project_profiles = {
             str(card.get("name") or "").strip(): card
             for card in project.get("character_profiles", [])
@@ -6554,11 +6555,11 @@ class FileProjectStore(
             profile = project_profiles.get(str(saved.get("name") or "").strip())
             if not isinstance(profile, dict):
                 continue
+            saved = _inherit_profile_taxonomy(saved, profile)
             if str(profile.get("character_tier") or "").strip().casefold() == "protagonist":
-                promoted = dict(saved)
-                promoted["role"] = "protagonist"
-                promoted["character_tier"] = "protagonist"
-                saved_characters[index] = promoted
+                saved["role"] = "protagonist"
+                saved["character_tier"] = "protagonist"
+            saved_characters[index] = saved
         sanitized["characters"] = saved_characters
         protagonist_indexes = [
             index
@@ -7050,8 +7051,7 @@ class FileProjectStore(
 
         synced_state = self._sync_after_chapter(chapter, updated_story)
         self._remove_chapter_markdowns(chapter_number)
-        self._write_text(paths["markdown"], body)
-        chapter = self._separate_chapter_body_to_markdown(chapter, paths)
+        chapter = self._write_chapter_markdown(chapter, paths, body)
         self._write_json(paths["json"], chapter)
         self._write_json(paths["review"], review)
         synced_state["current_chapter"] = max(int(synced_state.get("current_chapter") or 0), current_chapter)
@@ -7102,50 +7102,6 @@ class FileProjectStore(
                 snapshot["foreshadowing"] = deepcopy(ledger)
                 payloads[path] = saved_chapter
 
-    def _persist_historical_transaction(
-        self,
-        chapter: dict[str, Any],
-        review: dict[str, Any],
-        body: str,
-        payloads: dict[Path, Any],
-        *,
-        operation: str,
-        commit_message: str | None,
-    ) -> tuple[dict[str, Path], dict[str, Any]]:
-        chapter_number = int(chapter.get("chapter_number") or 0)
-        title = str(chapter.get("chapter_title") or f"Chapter {chapter_number}")
-        paths = self._chapter_paths(chapter_number, title)
-        existing_markdowns = list(self.chapters_dir.glob(f"{chapter_number:04d}*.md"))
-        managed_snapshot = self._snapshot_managed_files(
-            [
-                *payloads,
-                paths["json"],
-                paths["review"],
-                paths["markdown"],
-                self.story_system_dir / "chapter-index.json",
-                *existing_markdowns,
-            ],
-            [self.story_system_dir / "commits"],
-        )
-        try:
-            payloads[paths["json"]] = chapter
-            payloads[paths["review"]] = review
-            self._replace_json_transaction(payloads)
-            self._remove_chapter_markdowns(chapter_number)
-            self._write_text(paths["markdown"], body)
-            commit = self.commit(
-                message=commit_message or f"{operation} chapter {chapter_number}",
-                operation=operation,
-                chapter_number=chapter_number,
-            )
-        except Exception:
-            try:
-                self._restore_managed_files(*managed_snapshot)
-            except Exception as rollback_exc:
-                raise RuntimeError("historical_persistence_rollback_failed") from rollback_exc
-            raise
-        return paths, commit
-
     @_with_project_update_lock
     def persist_bundle(
         self,
@@ -7154,6 +7110,7 @@ class FileProjectStore(
         operation: str = "generate",
         commit_message: str | None = None,
         accept_quality_warnings: bool = False,
+        confirmed_title: str | None = None,
     ) -> dict[str, Any]:
         chapter = self._bundle_to_dict(bundle)
         from packages.story_core.opening_build import runtime as opening_runtime, execution as opening_execution
@@ -7170,6 +7127,7 @@ class FileProjectStore(
                 chapter_number,
                 operation=operation,
                 fallback_title=raw_title,
+                confirmed_title=confirmed_title,
             )
         title = _normalize_chapter_title(raw_title or f"Chapter {chapter_number}", chapter_number)
         chapter["chapter_title"] = title
@@ -7376,8 +7334,7 @@ class FileProjectStore(
 
         paths = self._chapter_paths(chapter_number, title)
         self._remove_chapter_markdowns(chapter_number)
-        self._write_text(paths["markdown"], body)
-        chapter = self._separate_chapter_body_to_markdown(chapter, paths)
+        chapter = self._write_chapter_markdown(chapter, paths, body)
         self._write_json(paths["json"], chapter)
         self._write_json(paths["review"], review)
         commit = self.commit(
@@ -7478,7 +7435,9 @@ class FileProjectStore(
         outline_status = self.rolling_fill_status(target_chapter)
         if outline_status.get("status") not in {"present", "legacy"}:
             raise ValueError(f"chapter_outline_required:{target_chapter}")
-        self.require_volume_detail_for_prose(target_chapter)
+        workflow = self.require_volume_detail_for_prose(target_chapter)
+        if workflow.get("trial") and persist:
+            raise ValueError("opening_candidate_confirmation_required")
         chapter_direction = self._resolve_chapter_direction(state, project, target_chapter, chapter_direction_id)
         if chapter_direction:
             state = dict(state)
@@ -7576,7 +7535,7 @@ class FileProjectStore(
             or self.state().get("story_id")
             or self.root.name
         )
-        if candidate.project_id != project_id:
+        if candidate.project_id.removeprefix("file:") != project_id.removeprefix("file:"):
             raise FileNotFoundError("candidate_not_found")
         if candidate.status == "confirmed":
             return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
@@ -7619,7 +7578,6 @@ class FileProjectStore(
                 # assert_review_current above admitted only a source-bound,
                 # semantically expression-only repair with an empty delta.
                 # Preserve later chapter snapshots and all live story state.
-                from hashlib import sha256
                 chapter_path = self.story_system_dir / "chapters" / f"{candidate.chapter_number:04d}.json"
                 chapter = self._read_json(chapter_path)
                 confirmed = self.chapter(candidate.chapter_number)
@@ -7629,10 +7587,8 @@ class FileProjectStore(
                 if body_path.parent != self.chapters_dir.resolve() or not body_path.is_file():
                     raise ValueError("candidate_review_source_changed")
                 _assert_auto_chapter_length(candidate.body, operation="regenerate", goal=self.project().get("target_chapter_words"))
-                chapter["body_sha256"] = sha256(candidate.body.encode("utf-8")).hexdigest()
-                chapter["body_chars"] = sum(not c.isspace() for c in candidate.body)
                 chapter["quality_report"] = deepcopy(candidate.quality_report)
-                self._write_text(body_path, candidate.body)
+                chapter = self._write_chapter_markdown(chapter, {"markdown": body_path}, candidate.body)
                 self._replace_json_transaction({chapter_path: chapter,
                     self.story_system_dir / "reviews" / f"{candidate.chapter_number:04d}.json": candidate.quality_report})
                 self.commit(message=f"reviewed expression repair chapter {candidate.chapter_number}",
@@ -7644,6 +7600,7 @@ class FileProjectStore(
                 payload,
                 operation=candidate.operation,
                 accept_quality_warnings=accept_quality_warnings,
+                confirmed_title=candidate.chapter_title,
             )
             # Apply the candidate's continuity delta to the
             # project canon so the next chapter's director
@@ -8516,8 +8473,7 @@ class FileProjectStore(
             self._sync_after_chapter(chapter, updated_story)
             paths = self._chapter_paths(chapter_number, next_title)
             self._remove_chapter_markdowns(chapter_number)
-            self._write_text(paths["markdown"], body)
-            chapter = self._separate_chapter_body_to_markdown(chapter, paths)
+            chapter = self._write_chapter_markdown(chapter, paths, body)
             self._write_json(paths["json"], chapter)
             self._write_json(paths["review"], review)
             commit = self.commit(

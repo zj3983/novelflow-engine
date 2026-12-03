@@ -23,17 +23,17 @@ def _nodes(template, start, end):
             for number in range(start, end + 1, 15)]
 
 
-def two_volume_store(tmp_path):
+def two_volume_store(tmp_path, *, first_end=50, final_end=60):
     store, graph, service = opening_store(tmp_path)
     payloads = opening_payloads()
     payloads["book_outline"]["overall"].update(
-        core_ending_chapter=60, extension_ceiling_chapter=60, planned_length=60)
+        core_ending_chapter=final_end, extension_ceiling_chapter=final_end, planned_length=final_end)
     first = payloads["volume_plan"]["arcs"][0]
-    first.update(end_chapter=50, is_final_arc=False)
-    first["story_nodes"] = _nodes(first["story_nodes"][0], 1, 50)
+    first.update(end_chapter=first_end, is_final_arc=False)
+    first["story_nodes"] = _nodes(first["story_nodes"][0], 1, first_end)
     second = deepcopy(first)
-    second.update(id="second", title="第二卷", start_chapter=51, end_chapter=60, is_final_arc=True)
-    second["story_nodes"] = _nodes(first["story_nodes"][0], 51, 60)
+    second.update(id="second", title="第二卷", start_chapter=first_end + 1, end_chapter=final_end, is_final_arc=True)
+    second["story_nodes"] = _nodes(first["story_nodes"][0], first_end + 1, final_end)
     payloads["volume_plan"]["arcs"].append(second)
     payloads["event_chains"]["event_chains"] = [
         {"arc_id": arc["id"], "nodes": deepcopy(arc["story_nodes"])}
@@ -51,7 +51,7 @@ def two_volume_store(tmp_path):
     project = NovelProject.model_validate(store.project())
     graph = runtime.graph_for(store, project)
     service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
-    for number in range(4, 51):
+    for number in range(4, first_end + 1):
         candidate = deepcopy(opening_payloads()["chapter_outline_3"])
         candidate["chapter"].update(chapter_number=number, title=f"首卷第{number}章")
         task_id = f"chapter_outline_{number}"
@@ -364,3 +364,37 @@ def test_extension_rejects_source_drift_without_migration(tmp_path):
     with pytest.raises(ValueError, match="opening_planning_source_conflict"):
         runtime.extend_next_volume(store, before.graph_revision)
     assert store.build_graph_store().read_state() == before
+
+
+def test_restored_book_crosses_chapter_200_and_confirms_next_volume(tmp_path):
+    store = two_volume_store(tmp_path, first_end=200, final_end=201)
+    _confirm_through(store, 1)
+    # Restore an already-written book just before the boundary. Exercise both
+    # boundary confirmations, extension and publication through their normal paths.
+    state = store.persisted_state()
+    state["current_chapter"] = 199
+    store.snapshot_store.replace_json_transaction({store.webnovel_dir / "state.json": state})
+    config = runtime.settings(store)
+    config["execution"].update(confirmed_through=199, source_fingerprint=execution.source_fingerprint(store))
+    store.snapshot_store.replace_json_transaction({store.webnovel_dir / runtime.SETTINGS: config})
+    _confirm_through(store, 200)
+    receipt = store.webnovel_dir / "opening_execution_receipts" / "200.json"
+    previous = receipt.read_bytes()
+    runtime.extend_next_volume(store, store.build_graph_store().read_state().graph_revision)
+    project = NovelProject.model_validate(store.project())
+    graph = runtime.graph_for(store, project)
+    service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
+    chapter = deepcopy(opening_payloads()["chapter_outline_3"])
+    chapter["chapter"].update(chapter_number=201, title="新卷的第一份证据")
+    result = service.commit_candidate("chapter_outline_201", chapter, requested_writes=graph.spec("chapter_outline_201").task.owns)
+    assert result.artifact, result.validation
+    handoff = runtime.deterministic_candidate(store, "outline_execution_contract", project, graph)
+    revision = service.inspect_graph().tasks["outline_execution_contract"].current_artifact_revision
+    result = service.commit_candidate("outline_execution_contract", handoff, expected_revision=revision, source="deterministic")
+    assert result.artifact, result.validation
+    runtime.publish_next_volume(store, graph, service, runtime.settings(store)["pending_extension"]["source_fingerprint"])
+    draft = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+    assert draft["chapter_number"] == 201 and store.persisted_state()["current_chapter"] == 200
+    store.confirm_candidate(draft["candidate_id"])
+    assert receipt.read_bytes() == previous
+    assert store.persisted_state()["current_chapter"] == 201

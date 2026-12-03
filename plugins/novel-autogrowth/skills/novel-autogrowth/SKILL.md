@@ -27,6 +27,11 @@ description: Use when 用户要操作 Novel Autogrowth Engine，包括查看项�
 
 ## 生成与改稿
 
+- 文件项目使用带 `file:` 前缀的作品 ID。先用 `get_writing_progress` 检查正式进度和待处理稿，再用 `get_writing_packet` 读取下一章资料。
+- 用户要求续写一章时，用 `generate_chapter_candidate` 排队，用 `get_chapter_job` 查询任务。拿到候选稿 ID 后，用 `get_chapter_candidate` 读取正文和拟入账事实，把工作台链接交给作者确认。
+- 文件项目的续写工具不可用时，走同一个 `POST /file-projects/{project_id}/generation-jobs` 接口，使用 `{"candidate_only":true}`。
+- 定稿后重新查询作品进度和候选稿状态。只有工作台确认的章节计入正式进度。
+
 - 生成前检查写作包里实际读取了哪些模块，并确认题材没有串入。
 - 导演产物必须是可执行的连续场景，不用总结代替剧情。
 - 写手依据动作、反应、对话和场景变化落笔，不复述规则、面板含义或后台因果。

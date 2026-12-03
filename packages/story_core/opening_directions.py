@@ -6,6 +6,7 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId, publication_platform_context
 from packages.story_core.agent_base import parse_json_message_content
 from packages.story_core.http_retry import post_json_with_retry
 from packages.story_core.model_gateway import ModelRequest, RuntimeModelGateway
@@ -100,7 +101,9 @@ class _StrictOpeningModel(BaseModel):
 
 class OpeningBrief(_StrictOpeningModel):
     schema_version: Literal["opening-brief/v1"] = "opening-brief/v1"
-    mode: Literal["blank", "inspiration"] = "inspiration"
+    mode: Literal["blank", "inspiration", "trial"] = "inspiration"
+    publication_platform_id: PublicationPlatformId | None = Field(default=None, exclude_if=lambda value: value is None)
+    reader_channel_id: ReaderChannelId | None = Field(default=None, exclude_if=lambda value: value is None)
     novel_type_id: str = Field(min_length=1, max_length=100)
     idea: str = Field(min_length=1, max_length=1000)
     working_title: str = Field(default="", max_length=120)
@@ -309,6 +312,11 @@ class LLMOpeningDirectionGenerator:
                                    "meaning": "创作篇幅目标，不是单次输出上限"},
                 "regeneration_guidance": normalized_guidance,
             }
+            platform = publication_platform_context(
+                validated_brief.publication_platform_id, "opening", reader_channel_id=validated_brief.reader_channel_id,
+            )
+            if platform:
+                prompt_context["publication_platform"] = platform
             trope_candidates = prompt_context.get("genre_trope_templates", [])
             system_prompt = (
                 "根据给定灵感生成三个明显不同的中文网文故事核心，只返回包含 directions 的 JSON。"

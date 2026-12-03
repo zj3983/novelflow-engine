@@ -55,7 +55,16 @@ def bind_director_planning(project_root, context):
     from packages.story_core.file_project_store import FileProjectStore
     store = FileProjectStore(project_root)
     if not runtime.enabled(store):
-        return context
+        if context.chapter_number != 1 or not (store.webnovel_dir / "opening_trial.json").is_file():
+            return context
+        if store.persisted_state().get("current_chapter"):
+            return context
+        from packages.story_core.agents.director.prompt import outline_chapter_number
+        chapter = next((item for item in store.project_outline()["chapters"] if item["chapter_number"] == 1), None)
+        if chapter is None:
+            return context
+        nearby = [item for item in context.nearby_outline if outline_chapter_number(item) != 1]
+        return context.model_copy(update={"nearby_outline": [*nearby, chapter]})
     with project_update_lock(store.root):
         authority = capture(store)
         if authority["chapter_number"] != context.chapter_number:
@@ -112,8 +121,6 @@ def capture(store):
         if not version["start_chapter"] <= target <= version["end_chapter"]:
             raise ValueError("opening_prose_chapter_not_planned")
         planning_projection(store, target)
-        # Keep the established complete-volume requirement, including its
-        # canonical chapter/rolling-outline checks, before any model call.
         store.require_volume_detail_for_prose(target)
         fingerprint = source_fingerprint(store)
         execution = config.get("execution")
@@ -131,6 +138,19 @@ def capture(store):
             "artifact_revisions": revisions, "source_fingerprint": fingerprint,
             "plan_version": version["version"],
         }
+
+
+def writing_workflow(store, target):
+    """The author pages and job admission share the same next writing action."""
+    workflow = store.volume_workflow_status(target)
+    if runtime.enabled(store):
+        workflow = {**workflow, "planning_page": "build"}
+        if target == int(store.persisted_state().get("current_chapter") or 0) + 1 and workflow["status"] != "ending_reached":
+            try:
+                capture(store)
+            except ValueError as exc:
+                workflow.update(next_action="prepare_opening", reason=str(exc))
+    return workflow
 
 
 def verify(store, authority):
