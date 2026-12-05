@@ -29,9 +29,10 @@ def source_fingerprint(store, *, project=None, outline=None, handoff=None):
 def planning_projection(store, chapter_number):
     """Project only committed Opening artifacts, never canonical/rolling overrides."""
     from packages.story_core.agents.director.prompt import build_outline_execution_contract
-    plan = runtime.canonical_plan(store).outline.model_dump(mode="json")
-    handoff = store.build_graph_store().read_artifact("outline_execution_contract")
-    expected = next((item for item in (handoff.payload["outline_execution_contract"] if handoff else [])
+    incremental = chapter_number >= (runtime.settings(store).get("incremental_from") or chapter_number + 1)
+    plan = runtime.canonical_plan(store, through=chapter_number if incremental else None).outline.model_dump(mode="json")
+    handoff = store.snapshot_store.read_json(store.webnovel_dir / "opening_execution_contracts.json", {})
+    expected = next((item for item in handoff.get("outline_execution_contract", [])
                      if item["chapter_number"] == chapter_number), None)
     contract = build_outline_execution_contract(SimpleNamespace(
         chapter_number=chapter_number, nearby_outline=plan["chapters"]))
@@ -87,7 +88,7 @@ def capture(store):
     """Short admission lock. Model work must happen after this returns."""
     with project_update_lock(store.root):
         config = runtime.settings(store)
-        if not config or config.get("sync_pending") or config.get("pending_extension"):
+        if not config or config.get("sync_pending"):
             raise ValueError("opening_prose_not_ready")
         state_data = store.snapshot_store.read_json(store.webnovel_dir / "state.json", {})
         target = int(state_data.get("current_chapter") or 0) + 1
@@ -96,34 +97,59 @@ def capture(store):
         state = store.build_graph_store().read_state()
         if state is None or state.definition_fingerprint != graph.definition.definition_fingerprint:
             raise ValueError("opening_prose_graph_conflict")
-        if any(task.status != "completed" or task.active_run_id for task in state.tasks.values()):
-            raise ValueError("opening_prose_graph_not_clean")
-        revisions = {key: task.current_artifact_revision for key, task in state.tasks.items()}
+        pending = config.get("pending_extension")
+        if pending and target > pending.get("published_through", pending["start_chapter"] - 1):
+            raise ValueError("opening_prose_not_ready")
         marker = store.build_graph_materialization()
-        if not marker or marker.get("artifact_revisions") != revisions:
-            raise ValueError("opening_prose_materialization_required")
-        handoff = store.build_graph_store().read_artifact("outline_execution_contract")
-        if handoff is None or store.snapshot_store.read_json(store.webnovel_dir / "opening_execution_contracts.json", None) != handoff.payload:
-            raise ValueError("opening_prose_handoff_conflict")
-        if not any(item.get("chapter_number") == target for item in handoff.payload["outline_execution_contract"]):
+        handoff = store.snapshot_store.read_json(store.webnovel_dir / "opening_execution_contracts.json", {})
+        revisions = {key: task.current_artifact_revision for key, task in state.tasks.items()}
+        if pending:
+            base = pending["base_artifact_revisions"]
+            if not marker or marker.get("artifact_revisions") != base or any(
+                revisions.get(key) != revision or state.tasks[key].status != "completed"
+                for key, revision in base.items() if key != "outline_execution_contract"
+            ):
+                raise ValueError("opening_prose_materialization_required")
+            task = state.tasks[f"chapter_outline_{target}"]
+            if task.status != "completed" or task.current_artifact_revision != pending["published_revision"]:
+                raise ValueError("opening_prose_graph_not_clean")
+        else:
+            if any(task.status != "completed" or task.active_run_id for task in state.tasks.values()):
+                raise ValueError("opening_prose_graph_not_clean")
+            if not marker or marker.get("artifact_revisions") != revisions:
+                raise ValueError("opening_prose_materialization_required")
+            artifact = store.build_graph_store().read_artifact("outline_execution_contract")
+            if artifact is None or handoff != artifact.payload:
+                raise ValueError("opening_prose_handoff_conflict")
+        if not any(item.get("chapter_number") == target for item in handoff.get("outline_execution_contract", [])):
             raise ValueError("opening_prose_chapter_not_planned")
         versions = config.get("plan_versions") or []
-        version = versions[-1] if versions else {"version": 1, "start_chapter": 1, "end_chapter": config.get("chapter_count", 3)}
+        version = pending or (versions[-1] if versions else {"version": 1, "start_chapter": 1, "end_chapter": config.get("chapter_count", 3)})
         if not version["start_chapter"] <= target <= version["end_chapter"]:
             raise ValueError("opening_prose_chapter_not_planned")
         planning_projection(store, target)
-        # Keep the established complete-volume requirement, including its
-        # canonical chapter/rolling-outline checks, before any model call.
         store.require_volume_detail_for_prose(target)
         fingerprint = source_fingerprint(store)
         execution = config.get("execution")
         if execution:
-            if execution.get("source_fingerprint") != fingerprint or execution.get("graph_revision") != state.graph_revision:
+            if execution.get("source_fingerprint") != fingerprint or (not pending and execution.get("graph_revision") != state.graph_revision):
                 raise ValueError("opening_prose_source_conflict")
         else:
             runtime.assert_sources_current(store)
             if target != 1 or project.pipeline_stage != "environment_ready":
                 raise ValueError("opening_prose_not_ready")
+        if target >= (config.get("incremental_from") or target + 1):
+            # Later chapters may publish during this model call or candidate review.
+            # Bind the candidate to the exact published prefix and the latest Canon.
+            outline = store.snapshot_store.read_json(store.webnovel_dir / "outline.json", {})
+            prefix = {**outline, "chapters": outline["chapters"][:target]}
+            contracts = {"outline_execution_contract": handoff["outline_execution_contract"][:target]}
+            selected = {key: revision for key, revision in revisions.items()
+                        if key != "outline_execution_contract" and
+                        (not key.startswith("chapter_outline_") or int(key.rsplit("_", 1)[1]) <= target)}
+            return {"schema_version": "opening-prose-authority/v2", "chapter_number": target,
+                    "plan_version": version["version"], "artifact_revisions": selected,
+                    "source_fingerprint": source_fingerprint(store, outline=prefix, handoff=contracts)}
         return {
             "schema_version": "opening-prose-authority/v1",
             "chapter_number": target, "graph_revision": state.graph_revision,
@@ -147,10 +173,13 @@ def record_confirmation(store, candidate):
         raise ValueError("opening_prose_authority_missing")
     config = dict(runtime.settings(store))
     config["execution"] = {
-        "graph_revision": authority["graph_revision"],
+        "graph_revision": config["execution"]["graph_revision"] if config.get("execution") else authority["graph_revision"],
         "confirmed_through": candidate.chapter_number,
         "source_fingerprint": source_fingerprint(store),
     }
+    pending = config.get("pending_extension")
+    if pending:
+        pending.update(confirmed_through=candidate.chapter_number, source_fingerprint=config["execution"]["source_fingerprint"])
     receipt = {
         "schema_version": "opening-prose-receipt/v1", "candidate_id": candidate.candidate_id,
         "chapter_number": candidate.chapter_number, "authority": deepcopy(authority),

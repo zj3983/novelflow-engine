@@ -18,6 +18,7 @@ from packages.story_core.models import (
     StoryState,
 )
 from packages.story_core.runtime_config import resolve_stage_runtime
+from packages.story_core.skill_packs import skill_pack_prompt_context
 
 
 # ── act / phase definitions ──────────────────────────────────
@@ -281,6 +282,15 @@ class OpenAIOutlineGenerator(BaseOpenAIProvider):
         )
 
     def _build_prompt(self, story: StoryState, target_chapters: int) -> str:
+        methods = []
+        for purpose in ("outline", "chapter_plan"):
+            selected = skill_pack_prompt_context(
+                story.enabled_skill_ids, enabled_module_ids=story.enabled_skill_module_ids,
+                project_skills=story.project_skills, purpose=purpose, genre_id=story.genre,
+                compact=True, max_serialized_chars=2200,
+            )
+            if selected:
+                methods.append(json.dumps({purpose: selected}, ensure_ascii=False))
         char_lines = []
         for c in story.characters:
             char_lines.append(
@@ -294,6 +304,7 @@ class OpenAIOutlineGenerator(BaseOpenAIProvider):
                 f"目标章节数：{target_chapters}",
                 f"主要角色：",
                 *char_lines,
+                *methods,
                 "",
                 "请生成完整的章节大纲。要求：",
                 "1. 每章有明确的冲突和转折。",

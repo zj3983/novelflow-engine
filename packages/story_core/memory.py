@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any
 
 from packages.story_core.models import (
@@ -125,31 +126,26 @@ def add_chapter_memory_index(
 
 
 def retrieve_relevant_memories(story: StoryState, query: str, *, limit: int = 6) -> list[MemoryIndexEntry]:
-    if not story.memory_index:
-        return []
+    return rank_memory_entries(story.memory_index, query, limit=limit)
+
+
+def rank_memory_entries(entries: list[MemoryIndexEntry], query: str, *, limit: int = 6,
+                        related_only: bool = False) -> list[MemoryIndexEntry]:
     query_terms = _memory_query_terms(query)
-    latest_chapter = max((entry.chapter_number for entry in story.memory_index), default=0)
+    phrases = set(re.findall(r"(?=([\u3400-\u9fff]{3}))", query))
 
     def score(entry: MemoryIndexEntry) -> tuple[int, int]:
         searchable = set(entry.tags + entry.characters + entry.locations + entry.factions + entry.quests + entry.items)
         text = " ".join(
             [entry.chapter_title, entry.summary, *entry.facts, *entry.unresolved_threads, *entry.resolved_threads]
         )
-        overlap = len(searchable & query_terms)
+        overlap = sum(1 for term in searchable if term and term in query)
         fuzzy = sum(1 for term in query_terms if term and term in text)
-        recency = max(0, entry.chapter_number - latest_chapter)
-        return (overlap * 10 + fuzzy * 3 + entry.chapter_number // 3, recency)
+        shared_phrases = phrases.intersection(re.findall(r"(?=([\u3400-\u9fff]{3}))", text))
+        return (overlap * 10 + fuzzy * 3 + len(shared_phrases), entry.chapter_number)
 
-    ranked = sorted(story.memory_index, key=score, reverse=True)
-    selected = [entry for entry in ranked if score(entry)[0] > 0][:limit]
-    if len(selected) < min(limit, len(story.memory_index)):
-        recent = sorted(story.memory_index, key=lambda item: item.chapter_number, reverse=True)
-        for entry in recent:
-            if entry not in selected:
-                selected.append(entry)
-            if len(selected) >= limit:
-                break
-    return selected[:limit]
+    ranked = sorted(((score(entry), entry) for entry in entries), key=lambda pair: pair[0], reverse=True)
+    return [entry for (relevance, _), entry in ranked if relevance or not related_only][:limit]
 
 
 def _top_values(entries: list[MemoryIndexEntry], attr: str, limit: int = 8) -> list[str]:

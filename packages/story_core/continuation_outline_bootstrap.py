@@ -34,6 +34,8 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from packages.story_core.skill_packs import project_skills_of
+from packages.story_core.outline_templates import OUTLINE_EVENT_GUIDANCE
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -704,10 +706,13 @@ class LLMRollingWindowGenerator:
             raw_existing_window_chapters if isinstance(raw_existing_window_chapters, list) else [],
         )
         request_context = dict(context)
+        project_skills = project_skills_of(request_context)
+        request_context.pop("project_skills", None)
         request_context.pop("previous_chapter_titles", None)
         request_context.pop("existing_window_chapter_titles", None)
         chapter_skill_context = skill_pack_prompt_context(
             list(enabled_skill_ids or []),
+            project_skills=project_skills,
             enabled_module_ids=enabled_skill_module_ids,
             purpose="chapter_plan",
             include_examples=True,
@@ -747,6 +752,7 @@ class LLMRollingWindowGenerator:
                     "role": "system",
                     "content": (
                         "为中文长篇小说生成滚动章节细纲，只返回JSON。"
+                        f"{OUTLINE_EVENT_GUIDANCE}"
                         "根字段只能是chapters，章节数量、顺序和chapter_number必须与"
                         "chapter_numbers完全一致。严格遵守output_schema。"
                         "scene_chain必须包含2至4个对象，不能写成字符串；每个对象填写"
@@ -894,15 +900,6 @@ def _checkpoint_path(root: Path) -> Path:
         / _BOOTSTRAP_CHECKPOINT_DIRNAME
         / _BOOTSTRAP_CHECKPOINT_FILENAME
     )
-
-
-def _read_json(path: Path) -> Any:
-    if not path.is_file():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 def _write_json_atomic(target: Path, payload: Any) -> None:
@@ -1555,6 +1552,10 @@ class ContinuationOutlineBootstrapper:
             "enabled_skill_ids": self._enabled_skill_ids(),
             "enabled_skill_module_ids": self._enabled_skill_module_ids(),
         }
+        planning_skills = [skill.model_dump() for skill in project_skills_of(project)
+                           if skill.enabled and skill.purpose in {"outline", "chapter_plan"}]
+        if planning_skills:
+            fingerprint_source["project_skills"] = planning_skills
         encoded = json.dumps(
             fingerprint_source,
             ensure_ascii=False,
@@ -1676,6 +1677,8 @@ class ContinuationOutlineBootstrapper:
         if not isinstance(state, dict):
             state = {}
         return {
+            "project_skills": [skill.model_dump() for skill in project_skills_of(project)
+                               if skill.enabled and skill.purpose == "chapter_plan"],
             "active_arc": _find_active_arc(
                 outline.get("arcs") if isinstance(outline.get("arcs"), list) else [],
                 self._current_chapter(),

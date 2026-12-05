@@ -19,6 +19,7 @@ from packages.story_core.chapter_length_policy import (
     CHAPTER_TARGET_MAX_CHARS,
     CHAPTER_TARGET_MIN_CHARS,
 )
+from packages.story_core.publication_platforms import publication_platform_context, render_publication_guidance
 
 from ..contracts import WriterRequest
 
@@ -56,6 +57,8 @@ def _render_director_artifact(request: WriterRequest) -> str:
                     for key, value in contract.payoff_contract.items()
                 )
             )
+        if contract.must_include:
+            lines.append("本章必写，在正文中逐项演出：" + "；".join(contract.must_include))
         if contract.must_not_write:
             lines.append("禁止提前写：" + "；".join(contract.must_not_write))
         lines.extend(
@@ -127,6 +130,7 @@ def _render_outline_contract(request: WriterRequest) -> str:
             f"本章最终状态变化：{contract.state_delta}",
             f"中段反馈：{contract.mid_feedback}",
             f"计划转折：{contract.planned_turn}",
+            *(["本章必写，在正文中逐项演出：" + "；".join(contract.must_include)] if contract.must_include else []),
             f"本章禁止提前解决：{'；'.join(contract.must_not_write)}",
             f"章末必须交出：{contract.planned_hook}",
             f"收益合同：{contract.payoff_contract}",
@@ -141,6 +145,8 @@ def _render_outline_contract(request: WriterRequest) -> str:
 
 
 def _render_previous_handoff(request: WriterRequest) -> str:
+    if request.chapter_brief:
+        return request.chapter_brief
     if not request.previous_tail and not request.continuity_facts:
         return ""
     sections: list[str] = []
@@ -166,6 +172,12 @@ def _current_character_state(card: dict[str, Any]) -> dict[str, Any]:
     established facts without re-deriving them.
     """
     state: dict[str, Any] = {}
+    if card.get("location"):
+        state["location"] = card["location"]
+    if card.get("knowledge_boundary"):
+        state["knowledge_boundary"] = card["knowledge_boundary"]
+    if card.get("inventory"):
+        state["inventory"] = card["inventory"]
     for namespace in ("current_state", "real_state", "game_state"):
         value = card.get(namespace)
         if isinstance(value, dict):
@@ -389,6 +401,15 @@ def build_writer_prompt(request: WriterRequest) -> str:
     preferences = _render_writing_preferences(request)
     if preferences:
         sections.append(preferences)
+    platform = publication_platform_context(
+        request.publication_platform_id, "prose",
+        reader_channel_id=request.reader_channel_id, chapter_number=request.chapter_number,
+    )
+    if platform:
+        sections.append(
+            "## 发表定位\n" + render_publication_guidance(platform) + "\n"
+            "作者要求、小说题材、本书文风与章纲事实优先。按本章已有的场景和结果安排开场、叙述重心与收尾。"
+        )
     if request.project_title or request.genre:
         sections.append(
             "## 项目元数据"
@@ -399,6 +420,8 @@ def build_writer_prompt(request: WriterRequest) -> str:
         sections.append(
             "## 本次写作指导（优先执行）\n" + request.rewrite_guidance.strip()
         )
+    if request.revision_source_body:
+        sections.append("待修改的完整正文：\n" + request.revision_source_body)
     sections.append(_render_director_artifact(request))
     contract = _render_outline_contract(request)
     if contract:

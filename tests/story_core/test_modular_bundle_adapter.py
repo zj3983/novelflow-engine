@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from packages.story_core.agents.contracts import DirectorArtifact
+from packages.story_core.continuity.delta import ContinuityDelta, TimelineAdvance
 from packages.story_core.engine import ChapterBundle
 from packages.story_core.models import StoryState
 from packages.story_core.modular_bundle_adapter import adapt_modular_bundle_to_legacy
@@ -59,7 +60,9 @@ def test_adapt_modular_bundle_to_legacy_preserves_workbench_contract(monkeypatch
             ],
         }
     )
-    continuity_delta = SimpleNamespace(chapter_number=2)
+    continuity_delta = ContinuityDelta(chapter_number=2, timeline_advances=[
+        TimelineAdvance(chapter_number=2, marker="bell", source_sentence="the old bell rang.")
+    ])
     modular_bundle = SimpleNamespace(
         director_artifact=director_artifact,
         body="The traveler climbed until the old bell rang.",
@@ -83,15 +86,13 @@ def test_adapt_modular_bundle_to_legacy_preserves_workbench_contract(monkeypatch
     assert isinstance(result, ChapterBundle)
     assert result.chapter_title == "The Bell at Dusk"
     assert result.body == modular_bundle.body
-    assert result.chapter_summary["facts"] == [
-        "the shrine comes into view",
-        "a hidden bell rings",
-    ]
-    assert result.chapter_summary["next_focus"] == "Footsteps answer the bell."
+    assert result.chapter_summary["facts"] == ["the old bell rang."]
+    assert result.chapter_summary["next_focus"] == ""
     assert result.next_outline == "Footsteps answer the bell."
     assert result.updated_story.current_chapter == 2
     assert [item.chapter_number for item in result.updated_story.chapter_summaries] == [1, 2]
-    assert result.updated_story.timeline[-1].impact == "Footsteps answer the bell."
+    assert result.updated_story.timeline[-1].impact == result.chapter_summary["summary"]
+    assert "Footsteps" not in result.updated_story.timeline[-1].impact
     assert result.continuity_delta is continuity_delta
     assert result.character_cards == [
         {"name": "the traveler", "role": "protagonist"},

@@ -283,6 +283,8 @@ def call_with_logging(
         chapter_number=chapter_number,
         stage=stage,
         agent=model_request.operation or stage,
+        chapter_brief_id=str((model_request.metadata or {}).get("chapter_brief_id") or ""),
+        purpose=str((model_request.metadata or {}).get("operation") or (model_request.metadata or {}).get("reason") or model_request.operation or stage),
         user_prompt=model_request.prompt or "",
         system_prompt=model_request.system_prompt,
         provider=model_request.provider,

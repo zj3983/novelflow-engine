@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, cast
 
@@ -7,6 +8,7 @@ from typing import Any, Literal, cast
 MIN_VOLUME_CHAPTERS = 50
 STORY_NODE_INTERVAL = 15
 DETAIL_BATCH_SIZE = 15
+CHAPTER_WINDOW_SIZE = 4
 
 VolumeWorkflowStatus = Literal[
     "volume_missing",
@@ -18,6 +20,60 @@ VolumeWorkflowStatus = Literal[
 ]
 
 _NODE_CONTENT_FIELDS = ("objective", "pressure", "turn", "payoff", "next_effect")
+_PLOT_FIELDS = (
+    "goal", "chapter_goal", "obstacle", "action", "turn", "payoff", "ending_hook",
+    "core_conflict", "gain", "cost", "hook", "state_delta", "opponent_response",
+    "gain_or_loss",
+)
+_OUTLINE_PLACEHOLDER = re.compile(
+    r"(?:第[0-9零一二三四五六七八九十百千]+章(?:细纲|剧情点)?|"
+    r"(?:(?:本章)?(?:目标|剧情|细纲|章纲|内容|大纲))?"
+    r"(?:待定|待补[充齐]?|待完善|待填(?:写)?|待规划|待生成|待写|暂缺|暂无|占位(?:符)?|后续补充)|"
+    r"无|无新增代价|无变化|继续推进剧情|推进剧情|todo|tbd|placeholder|continue|none|na)",
+    re.IGNORECASE,
+)
+
+
+def has_outline_text(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"[\W_]+", "", value)
+    return bool(text and not _OUTLINE_PLACEHOLDER.fullmatch(text))
+
+
+def chapter_has_plot_detail(chapter: Mapping[str, Any]) -> bool:
+    """Older plans can carry usable beats without satisfying today's generation schema."""
+    if any(has_outline_text(chapter.get(key)) for key in _PLOT_FIELDS):
+        return True
+    summary = chapter.get("summary")
+    if isinstance(summary, str) and any(
+        part != chapter.get("title") and has_outline_text(part) for part in summary.split(" · ")
+    ):
+        return True
+    for key in ("payoff_contract", "chapter_sop"):
+        contract = chapter.get(key)
+        if isinstance(contract, dict) and any(has_outline_text(value) for value in contract.values()):
+            return True
+    for key in ("scene_chain", "scenes"):
+        for scene in chapter.get(key) or []:
+            if isinstance(scene, dict) and any(
+                has_outline_text(scene.get(field))
+                for field in ("goal", "obstacle", "action", "change", "result", "next")
+            ):
+                return True
+    return any(has_outline_text(beat) for beat in chapter.get("must_include") or [])
+
+
+def usable_chapter_outlines(*outlines: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    chapters: dict[int, dict[str, Any]] = {}
+    for outline in outlines:
+        for row in outline.get("chapters") or []:
+            if not isinstance(row, dict):
+                continue
+            number = row.get("chapter_number", row.get("number"))
+            if type(number) is int and number > 0 and chapter_has_plot_detail(row):
+                chapters[number] = {**row, "chapter_number": number}
+    return chapters
 
 
 def _as_mapping(value: object) -> Mapping[str, Any]:
@@ -290,6 +346,6 @@ def derive_volume_workflow(
     }
     if not detailed:
         return "volume_plan_ready"
-    if detailed == set(range(start, end + 1)):
+    if target in detailed:
         return "ready_to_write"
     return "detail_partial"

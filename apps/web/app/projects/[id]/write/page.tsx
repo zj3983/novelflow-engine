@@ -21,6 +21,7 @@ import {
   fetchGenerationJob,
   fetchProjectWritingPacket,
   fetchVolumeWorkflow,
+  searchFileProjectProse,
   startFileProjectRegenerationJob,
   startFileProjectExpansionJob,
   startFileProjectReviewRepairJob,
@@ -31,6 +32,7 @@ import {
   type CodexWritingPacket,
   type GenerationJobStep,
   type LengthReview,
+  type ProseSearchMatch,
   type SimplifiedReview as SimplifiedReviewData,
   type VolumeWorkflowResponse,
 } from "../../../../lib/api";
@@ -73,6 +75,7 @@ function CandidatePanel({
   onRepair,
   onContextReview,
   repairDisabled,
+  error: candidateError,
 }: {
   candidate: CandidateDraft;
   action: "confirm" | "force-confirm" | "discard" | null;
@@ -83,6 +86,7 @@ function CandidatePanel({
   onRepair?: () => void;
   onContextReview?: () => void;
   repairDisabled?: boolean;
+  error?: string | null;
 }) {
   const hasQualityWarnings = candidate.quality_report?.ok === false;
   const lengthReview = candidate.quality_report?.length_review as LengthReview | undefined;
@@ -136,6 +140,7 @@ function CandidatePanel({
           </article>
         </details>
       ) : null}
+      {candidateError ? <p className="ws-error" role="alert">{userFacingErrorMessage(candidateError)}</p> : null}
       <footer className="ws-candidate__actions">
         <p>{previousVersion ? "提交后会用候选稿替换当前版本。" : "确认后，候选稿会成为本章正文。"}</p>
         <div className="ws-toolbar">
@@ -262,6 +267,7 @@ export default function WritePage() {
   const searchParams = useSearchParams();
   const { project, story, chapterIndex, error, loading: workspaceLoading, encodedProjectId, projectId, refreshVersion, refresh } = useProjectWorkspace();
   const [query, setQuery] = useState("");
+  const [proseSearch, setProseSearch] = useState<{ projectId: string; query: string; matches: ProseSearchMatch[]; error?: boolean } | null>(null);
   const [page, setPage] = useState(1);
   const [regenerating, setRegenerating] = useState(false);
   const [expanding, setExpanding] = useState(false);
@@ -363,12 +369,28 @@ export default function WritePage() {
     setTemporaryGuidance("");
   }
 
+  const isFileProject = projectId.startsWith("file:") || project?.storage_source === "file";
   const normalizedQuery = query.trim().toLowerCase();
+  useEffect(() => {
+    if (!isFileProject || !normalizedQuery) return;
+    let active = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const matches = await searchFileProjectProse(projectId, normalizedQuery);
+        if (active) setProseSearch({ projectId, query: normalizedQuery, matches });
+      } catch {
+        if (active) setProseSearch({ projectId, query: normalizedQuery, matches: [], error: true });
+      }
+    }, 250);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [isFileProject, projectId, normalizedQuery, refreshVersion]);
+  const currentSearch = proseSearch?.projectId === projectId && proseSearch.query === normalizedQuery ? proseSearch : null;
+  const passages = useMemo(() => new Map(currentSearch?.matches.map((m) => [m.chapter_number, m.text])), [currentSearch]);
   const filteredBundles = useMemo(() => {
     const sorted = [...chapterIndex].reverse();
     if (!normalizedQuery) return sorted;
-    return sorted.filter((bundle) => chapterSearchText(bundle).includes(normalizedQuery));
-  }, [chapterIndex, normalizedQuery]);
+    return sorted.filter((bundle) => chapterSearchText(bundle).includes(normalizedQuery) || passages.has(bundle.chapter_number));
+  }, [chapterIndex, normalizedQuery, passages]);
   const totalPages = Math.max(1, Math.ceil(filteredBundles.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const visibleBundles = filteredBundles.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
@@ -388,7 +410,6 @@ export default function WritePage() {
     keepChapterInView(container, chapterItem);
   }, [filteredBundles, refreshVersion, requestedChapter, safePage]);
 
-  const isFileProject = projectId.startsWith("file:") || project?.storage_source === "file";
   const canRegenerate = Boolean(
     chapter &&
       isFileProject &&
@@ -504,11 +525,12 @@ export default function WritePage() {
   }, [isFileProject, nextChapterNumber, projectId, requestedChapter, refreshVersion]);
 
   const nextChapterOutline = nextWritingPacket?.next_chapter_outline ?? null;
-  const nextChapterOutlineSource = nextWritingPacket?.next_chapter_outline_source ?? null;
   const rollingFill = nextWritingPacket?.rolling_fill ?? null;
   const endingReached = volumeWorkflow?.status === "ending_reached";
+  const openingPlanning = volumeWorkflow?.opening;
+  const planningBlocked = openingPlanning ? !openingPlanning.can_generate : volumeWorkflow?.next_action !== "generate_prose";
   const nextChapterNeedsOutline = isFileProject
-    && (volumeWorkflowLoading || Boolean(volumeWorkflowError) || volumeWorkflow?.status !== "detail_complete");
+    && (volumeWorkflowLoading || Boolean(volumeWorkflowError) || planningBlocked);
   const continuousGeneration = useContinuousGeneration({
     enabled: isFileProject,
     projectId,
@@ -519,13 +541,15 @@ export default function WritePage() {
     busy: expanding || regenerating || generatingNext,
     refresh,
   });
-  const nextChapterActionLabel = volumeWorkflow?.status === "volume_missing"
-    ? "先设计下一卷"
-    : volumeWorkflow?.status === "volume_plan_ready"
-      ? "先生成本卷细纲"
-      : volumeWorkflow?.status === "detail_partial"
-        ? "继续生成本卷细纲"
-        : "生成下一章";
+  const missingVolume = volumeWorkflow?.status === "volume_missing";
+  const nextChapterPlanningHref = openingPlanning
+    ? `/projects/${encodedProjectId}/build`
+    : `/projects/${encodedProjectId}/outline?tab=${missingVolume ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${missingVolume ? "volume_missing" : "chapter_outline_required"}`;
+  const nextChapterActionLabel = openingPlanning && planningBlocked
+    ? "前往准备故事"
+    : missingVolume
+    ? nextChapterNumber === 1 ? "先准备首卷" : "先设计下一卷"
+    : planningBlocked ? `补第 ${nextChapterNumber} 章章纲` : "生成下一章";
   const writingReview = chapter?.quality_report?.writing_review;
   const downstreamNotice = downstreamRewriteNotice(chapter?.quality_report);
   const lengthReview = chapter?.quality_report?.length_review ?? writingReview?.length_review;
@@ -699,11 +723,7 @@ export default function WritePage() {
   async function handleGenerateNextChapter() {
     if (!generationTargetId || !canGenerateNext || endingReached) return;
     if (nextChapterNeedsOutline) {
-      const reason = volumeWorkflow?.status === "volume_missing"
-        ? "volume_missing"
-        : "volume_detail_required";
-      const tab = volumeWorkflow?.status === "volume_missing" ? "arcs" : "chapters";
-      router.push(`/projects/${encodedProjectId}/outline?tab=${tab}&chapter=${nextChapterNumber}&reason=${reason}`);
+      router.push(nextChapterPlanningHref);
       return;
     }
     const operationToken = ++operationTokenRef.current;
@@ -749,7 +769,8 @@ export default function WritePage() {
       ) {
         const needsVolume = detail.includes("next_volume_required");
         router.push(
-          `/projects/${encodedProjectId}/outline?tab=${needsVolume ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${needsVolume ? "volume_missing" : "volume_detail_required"}`,
+          openingPlanning ? nextChapterPlanningHref
+            : `/projects/${encodedProjectId}/outline?tab=${needsVolume ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${needsVolume ? "volume_missing" : "chapter_outline_required"}`,
         );
       } else if (operationIsActive()) {
         setRegenerateError(detail);
@@ -769,6 +790,7 @@ export default function WritePage() {
     try {
       await confirmFileProjectCandidate(projectId, pendingCandidate.candidate_id, force);
       setPendingCandidate(null);
+      setGenerationSteps([]);
       void refresh().catch(() => undefined);
       router.replace(`/projects/${encodedProjectId}/write?chapter=${pendingCandidate.chapter_number}`);
     } catch (err) {
@@ -785,6 +807,7 @@ export default function WritePage() {
     try {
       await discardFileProjectCandidate(projectId, pendingCandidate.candidate_id);
       setPendingCandidate(null);
+      setGenerationSteps([]);
     } catch (err) {
       setRegenerateError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -891,12 +914,17 @@ export default function WritePage() {
                   className="ws-input"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="标题、章节号、摘要"
+                  placeholder={isFileProject ? "标题、章节号、摘要、定稿正文" : "标题、章节号、摘要"}
                 />
               </label>
+              {isFileProject && normalizedQuery && !currentSearch ? <small role="status">正在检索定稿正文…</small> : null}
+              {currentSearch?.error ? <small role="status">正文检索失败，当前显示目录匹配项。</small> : null}
+              {currentSearch && !currentSearch.error && !filteredBundles.length ? <small role="status">没有匹配的章节。</small> : null}
               <div className="ws-chapter-list" ref={chapterListRef}>
                 {visibleBundles.map((bundle) => {
                   const active = bundle.chapter_number === requestedChapter;
+                  const passage = passages.get(bundle.chapter_number);
+                  const hit = passage?.toLowerCase().indexOf(normalizedQuery) ?? -1;
                   return (
                     <Link
                       key={bundle.chapter_number}
@@ -908,7 +936,9 @@ export default function WritePage() {
                     >
                       <span>第 {bundle.chapter_number} 章</span>
                       <strong>{bundle.chapter_title || "未命名"}</strong>
-                      <small>{bundle.body_chars} 字</small>
+                      {passage && hit >= 0 ? (
+                        <small title={passage}>{passage.slice(Math.max(0, hit - 12), hit)}<mark>{passage.slice(hit, hit + normalizedQuery.length)}</mark>{passage.slice(hit + normalizedQuery.length, hit + normalizedQuery.length + 18)}</small>
+                      ) : <small>{bundle.body_chars} 字</small>}
                     </Link>
                   );
                 })}
@@ -943,6 +973,7 @@ export default function WritePage() {
             {pendingCandidate ? (
               <CandidatePanel
                 candidate={pendingCandidate}
+                error={regenerateError}
                 action={candidateAction}
                 onDiscard={() => void handleDiscardCandidate()}
                 onConfirm={() => void handleConfirmCandidate()}
@@ -1046,10 +1077,10 @@ export default function WritePage() {
                 </Link>
               </section>
             ) : null}
-            {isFileProject && (volumeWorkflowLoading || volumeWorkflowError || (volumeWorkflow && volumeWorkflow.status !== "detail_complete")) ? (
+            {isFileProject && (endingReached || nextChapterNeedsOutline) ? (
               <section className="ws-next-step" aria-label="下一章准备状态">
                 <div>
-                  <strong>{endingReached ? "已到设定的完结章" : volumeWorkflowLoading ? "正在准备下一章" : "下一章需要先完成细纲"}</strong>
+                  <strong>{endingReached ? "已到设定的完结章" : volumeWorkflowLoading ? "正在准备下一章" : "下一章的写作准备"}</strong>
                   <p>
                     {endingReached
                       ? "可以继续修订已有章节，或回到大纲页检查结尾安排。"
@@ -1057,11 +1088,9 @@ export default function WritePage() {
                       ? "正在检查下一章的章节安排。"
                       : volumeWorkflowError
                         ? "大纲状态暂时无法读取，请稍后重试或查看运行记录。"
-                        : volumeWorkflow?.status === "volume_missing"
-                          ? "先设计新一卷，再生成这一卷的章节细纲。"
-                          : volumeWorkflow?.status === "detail_partial"
-                            ? `请先补完第 ${volumeWorkflow?.volume_range?.[0]}–${volumeWorkflow?.volume_range?.[1]} 章的细纲。`
-                            : `请先完成第 ${volumeWorkflow?.volume_range?.[0]}–${volumeWorkflow?.volume_range?.[1]} 章的细纲。`}
+                        : openingPlanning?.message ?? (volumeWorkflow?.status === "volume_missing"
+                          ? "先为这一章定好所属卷，再写下本章的剧情。"
+                          : `写下或生成第 ${nextChapterNumber} 章的剧情，就可以开写。`)}
                   </p>
                 </div>
                 {volumeWorkflowError ? (
@@ -1075,7 +1104,7 @@ export default function WritePage() {
                 ) : !volumeWorkflowLoading && volumeWorkflow ? (
                   <Link
                     className="ws-btn ws-btn--sm"
-                    href={`/projects/${encodedProjectId}/outline?tab=${volumeWorkflow.status === "volume_missing" ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${volumeWorkflow.status === "volume_missing" ? "volume_missing" : "volume_detail_required"}`}
+                    href={nextChapterPlanningHref}
                   >
                     {nextChapterActionLabel}
                   </Link>
@@ -1087,18 +1116,16 @@ export default function WritePage() {
             {!endingReached || continuousGeneration.active || temporaryGuidance ? <details className="ws-writing-details ws-writing-details--tools" open={continuousGeneration.active || undefined}>
               <summary>
                 <span>{endingReached ? "结尾修订提示" : "下一章与创作工具"}</span>
-                <small>{endingReached ? "本次改稿提示" : "细纲、自动续写、本次改稿提示"}</small>
+                <small>{endingReached ? "本次改稿提示" : "章纲、自动续写、本次改稿提示"}</small>
               </summary>
               <div className="ws-writing-details__content">
                 {!endingReached && nextWritingPacket && rollingFill ? (
                   <RollingOutlineCard
                     chapterNumber={nextChapterNumber}
                     status={rollingFill.status}
-                    source={nextChapterOutlineSource}
                     outline={nextChapterOutline}
                     error={rollingFill.error ?? ""}
-                    filledChapterNumbers={rollingFill.filled_chapter_numbers ?? []}
-                    outlineHref={`/projects/${encodedProjectId}/outline?tab=chapters&chapter=${nextChapterNumber}`}
+                    outlineHref={openingPlanning ? nextChapterPlanningHref : `/projects/${encodedProjectId}/outline?tab=chapters&chapter=${nextChapterNumber}`}
                   />
                 ) : null}
                 {isFileProject && (!endingReached || continuousGeneration.active) ? (
@@ -1200,6 +1227,7 @@ export default function WritePage() {
         <article className="ws-reader ws-reader--candidate" id="chapter-reader">
           <CandidatePanel
             candidate={pendingCandidate}
+            error={regenerateError}
             action={candidateAction}
             onDiscard={() => void handleDiscardCandidate()}
             onConfirm={() => void handleConfirmCandidate()}
@@ -1221,19 +1249,19 @@ export default function WritePage() {
           >
             {generatingNext ? "生成中..." : "生成第一章"}
           </button>
-          {isFileProject && (volumeWorkflowLoading || volumeWorkflowError || (volumeWorkflow && volumeWorkflow.status !== "detail_complete")) ? (
+          {nextChapterNeedsOutline ? (
             <section className="ws-card" aria-label="第一章准备状态">
               <p className="ws-card__hint">
                 {volumeWorkflowLoading
-                  ? "正在检查第一卷细纲。"
+                  ? "正在检查首卷和第 1 章章纲。"
                   : volumeWorkflowError
                     ? `卷纲状态读取失败：${volumeWorkflowError}`
-                    : "请先在大纲页完成第一卷设计和整卷章节细纲。"}
+                    : openingPlanning?.message ?? (missingVolume ? "先准备首卷卷纲，再写下第 1 章的剧情。" : "写下或生成第 1 章的剧情，就可以开写。")}
               </p>
               {!volumeWorkflowLoading && !volumeWorkflowError && volumeWorkflow ? (
                 <Link
                   className="ws-btn ws-btn--sm ws-btn--primary"
-                  href={`/projects/${encodedProjectId}/outline?tab=${volumeWorkflow.status === "volume_missing" ? "arcs" : "chapters"}&chapter=${nextChapterNumber}`}
+                  href={nextChapterPlanningHref}
                 >
                   {nextChapterActionLabel}
                 </Link>

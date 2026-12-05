@@ -6,16 +6,19 @@ import re
 import shutil
 import tempfile
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from packages.story_core.novel_type_ids import canonical_novel_type_id
 
 
 SKILL_PACK_SCHEMA_VERSION = "skill-pack/v1"
 DEFAULT_SKILL_PACKS_DIR = Path("data") / "skill-packs"
+PROJECT_SKILL_ID = "@project"
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 _MANDATORY_HEADING_MARKERS = (
     "\u89c4\u5219",
@@ -30,6 +33,23 @@ _MANDATORY_HEADING_MARKERS = (
 )
 
 
+class ProjectSkill(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
+    title: str = Field(min_length=1, max_length=80)
+    purpose: Literal["outline", "chapter_plan", "writer", "reviewer"]
+    instructions: str = Field(min_length=1, max_length=800)
+    enabled: bool = True
+
+
+_PROJECT_SKILLS = TypeAdapter(list[ProjectSkill])
+
+
+def project_skills_of(project: Mapping[str, Any]) -> list[ProjectSkill]:
+    return _PROJECT_SKILLS.validate_python(project.get("project_skills", []))
+
+
 @dataclass(frozen=True)
 class SkillModule:
     module_id: str
@@ -42,7 +62,7 @@ class SkillModule:
 
 
 @dataclass(frozen=True)
-class SkillPack:
+class SkillPackContent:
     skill_id: str
     name: str
     version: str
@@ -50,6 +70,10 @@ class SkillPack:
     description: str
     root_content: str
     modules: list[SkillModule]
+
+
+@dataclass(frozen=True)
+class SkillPack(SkillPackContent):
     path: Path
 
     def summary(self) -> dict[str, Any]:
@@ -426,7 +450,7 @@ def list_skill_packs(root: Path | None = None) -> list[SkillPack]:
         return []
     packs: list[SkillPack] = []
     for child in sorted(base.iterdir()):
-        if not child.is_dir():
+        if child.name.startswith(".") or not child.is_dir():
             continue
         try:
             packs.append(load_skill_pack(child))
@@ -443,6 +467,39 @@ def get_skill_pack(skill_id: str, root: Path | None = None) -> SkillPack | None:
     return None
 
 
+def default_skill_modules(root: Path | None = None) -> list[str]:
+    path = (root or skill_packs_root()) / ".defaults.json"
+    if not path.is_file():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))["enabled_skill_module_ids"]
+
+
+def save_default_skill_modules(module_ids: list[str], root: Path | None = None) -> list[str]:
+    registry = root or skill_packs_root()
+    installed = {skill_module_key(pack.skill_id, module_id)
+                 for pack in list_skill_packs(registry)
+                 for module_id in ("root", *(module.module_id for module in pack.modules))}
+    selected = list(dict.fromkeys(module_ids))
+    if any(key not in installed for key in selected):
+        raise ValueError("unknown_default_skill_module")
+    registry.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(registry / ".defaults.json", {"enabled_skill_module_ids": selected})
+    return selected
+
+
+def _prune_skill_defaults(registry: Path, skill_id: str, remaining: set[str]) -> None:
+    defaults = default_skill_modules(registry)
+    prefix = skill_id + "::"
+    kept = [key for key in defaults if not key.startswith(prefix) or key.removeprefix(prefix) in remaining]
+    if kept != defaults:
+        _write_json_atomic(registry / ".defaults.json", {"enabled_skill_module_ids": kept})
+
+
+def new_book_skill_selection() -> tuple[list[str], list[str]]:
+    modules = default_skill_modules()
+    return list(dict.fromkeys(key.split("::", 1)[0] for key in modules)), modules
+
+
 def _file_projects_root() -> Path:
     configured = os.getenv("NOVEL_AUTOGROWTH_FILE_PROJECTS_DIR")
     if configured:
@@ -451,12 +508,26 @@ def _file_projects_root() -> Path:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    temporary = path.with_name(f".{path.name}.skill-uninstall.tmp")
+    temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
-def _scrub_project_skill_reference(project_root: Path, skill_id: str) -> bool:
+def without_installed_skill(
+    pack_ids: list[str], module_ids: list[str] | None, skill_id: str, module_id: str | None = None,
+) -> tuple[list[str], list[str] | None]:
+    prefix = skill_id + "::"
+    if module_id is None:
+        return ([key for key in pack_ids if key != skill_id],
+                [key for key in module_ids if not key.startswith(prefix)] if module_ids is not None else None)
+    if module_ids is None or prefix + module_id not in module_ids:
+        return pack_ids, module_ids
+    kept = [key for key in module_ids if key != prefix + module_id]
+    packs = pack_ids if any(key.startswith(prefix) for key in kept) else [key for key in pack_ids if key != skill_id]
+    return packs, kept
+
+
+def _scrub_project_skill_reference(project_root: Path, skill_id: str, module_id: str | None = None) -> bool:
     changed = False
     for filename in ("project.json", "state.json"):
         path = project_root / ".webnovel" / filename
@@ -466,46 +537,17 @@ def _scrub_project_skill_reference(project_root: Path, skill_id: str) -> bool:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("enabled_skill_ids"), list):
+        if not isinstance(payload, dict):
             continue
-        enabled = [str(item).strip() for item in payload["enabled_skill_ids"] if str(item).strip()]
-        next_enabled = [item for item in enabled if item != skill_id]
-        if next_enabled == enabled:
-            continue
-        payload["enabled_skill_ids"] = next_enabled
-        _write_json_atomic(path, payload)
-        changed = True
-    return changed
-
-
-def _scrub_project_skill_module_reference(project_root: Path, skill_id: str, module_id: str) -> bool:
-    module_key = skill_module_key(skill_id, module_id)
-    pack_prefix = f"{normalize_skill_id(skill_id)}::"
-    changed = False
-    for filename in ("project.json", "state.json"):
-        path = project_root / ".webnovel" / filename
-        if not path.is_file():
-            continue
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("enabled_skill_module_ids"), list):
-            # Projects without this field use the legacy whole-pack mode. Keep
-            # their pack selection intact; the removed module simply vanishes.
-            continue
-        enabled_modules = [str(item).strip() for item in payload["enabled_skill_module_ids"] if str(item).strip()]
-        next_modules = [item for item in enabled_modules if item != module_key]
-        if next_modules == enabled_modules:
-            continue
-        payload["enabled_skill_module_ids"] = next_modules
-        enabled_packs = payload.get("enabled_skill_ids")
-        if isinstance(enabled_packs, list) and not any(item.startswith(pack_prefix) for item in next_modules):
-            payload["enabled_skill_ids"] = [
-                str(item).strip() for item in enabled_packs if str(item).strip() != normalize_skill_id(skill_id)
-            ]
-        _write_json_atomic(path, payload)
-        changed = True
+        packs = resolve_enabled_skill_ids(payload)
+        modules = resolve_enabled_skill_module_ids(payload)
+        updated_packs, updated_modules = without_installed_skill(packs, modules, skill_id, module_id)
+        if (updated_packs, updated_modules) != (packs, modules):
+            payload["enabled_skill_ids"] = updated_packs
+            if modules is not None:
+                payload["enabled_skill_module_ids"] = updated_modules
+            _write_json_atomic(path, payload)
+            changed = True
     return changed
 
 
@@ -525,6 +567,7 @@ def uninstall_skill_pack(
         raise KeyError("skill_pack_not_found")
 
     shutil.rmtree(target)
+    _prune_skill_defaults(registry, normalized, set())
     affected_project_ids: list[str] = []
     project_base = (projects_root or _file_projects_root()).resolve()
     if project_base.is_dir():
@@ -572,13 +615,14 @@ def uninstall_skill_module(
         raise ValueError("invalid_skill_module_path")
 
     shutil.rmtree(module_root)
+    _prune_skill_defaults(registry, normalized_skill_id, {"root", *(m.module_id for m in pack.modules if m != module)})
     affected_project_ids: list[str] = []
     project_base = (projects_root or _file_projects_root()).resolve()
     if project_base.is_dir():
         for project_root in sorted(project_base.iterdir()):
             if not project_root.is_dir():
                 continue
-            if _scrub_project_skill_module_reference(project_root, normalized_skill_id, normalized_module_id):
+            if _scrub_project_skill_reference(project_root, normalized_skill_id, normalized_module_id):
                 affected_project_ids.append(project_root.name)
 
     updated_pack = get_skill_pack(normalized_skill_id, registry)
@@ -596,12 +640,24 @@ def uninstall_skill_module(
 def import_skill_pack_from_path(source_path: str | Path, root: Path | None = None) -> SkillPack:
     source = Path(source_path).resolve()
     pack = load_skill_pack(source)
-    base = root or skill_packs_root()
+    base = (root or skill_packs_root()).resolve()
     base.mkdir(parents=True, exist_ok=True)
     target = base / pack.skill_id
-    if target.exists():
-        shutil.rmtree(target)
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+    if target != source:
+        if base.is_relative_to(source):
+            raise ValueError("skill_pack_source_contains_registry")
+        with tempfile.TemporaryDirectory(prefix=".import-", dir=base) as staging:
+            incoming, previous = Path(staging) / "incoming", Path(staging) / "previous"
+            shutil.copytree(source, incoming, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+            if target.exists():
+                target.replace(previous)
+            try:
+                incoming.replace(target)
+            except OSError:
+                if previous.exists():
+                    previous.replace(target)
+                raise
+    _prune_skill_defaults(base, pack.skill_id, {"root", *(m.module_id for m in pack.modules)})
     return load_skill_pack(target)
 
 
@@ -653,22 +709,45 @@ def _render_compact_skill_context(
     return contexts
 
 
+def _selected_prompt_packs(
+    skill_ids: list[str], module_ids: list[str] | None, project_skills: Sequence[ProjectSkill],
+) -> Iterator[tuple[SkillPackContent, set[str] | None]]:
+    local_modules = [
+        SkillModule(skill.id, skill.title, "", "", [skill.purpose], f"【{skill.title}】\n{skill.instructions}", "")
+        for skill in project_skills if skill.enabled
+    ]
+    if local_modules:
+        # Installed IDs cannot contain @, so a shared pack cannot shadow the book's own methods.
+        yield SkillPackContent(PROJECT_SKILL_ID, "本书专属技能", "", "", "", "", local_modules), None
+    selected = {str(key).strip() for key in module_ids} if module_ids is not None else None
+    for skill_id in skill_ids:
+        pack = get_skill_pack(skill_id)
+        if pack is not None:
+            yield pack, selected
+
+
+def _module_instruction_blocks(
+    pack: SkillPackContent, module: SkillModule, *, limit: int, include_examples: bool, genre_id: str,
+) -> list[tuple[int, str]]:
+    # The author supplied this instruction directly. Preserve its wording and reserve its space before shared methods.
+    if pack.skill_id == PROJECT_SKILL_ID:
+        return [(0, module.content)] if len(module.content) <= limit else []
+    return _selected_skill_instruction_blocks(module.content, limit=limit, include_examples=include_examples, genre_id=genre_id)
+
+
 def _compact_skill_pack_prompt_context(
     skill_ids: list[str],
     *,
     enabled_module_ids: list[str] | None,
+    project_skills: Sequence[ProjectSkill],
     purpose: str | None,
     include_examples: bool,
     genre_id: str,
     max_chars_per_pack: int,
     max_serialized_chars: int | None,
 ) -> list[dict[str, Any]]:
-    selected_module_keys = None if enabled_module_ids is None else {str(item).strip() for item in enabled_module_ids}
     sources: list[dict[str, Any]] = []
-    for skill_id in skill_ids:
-        pack = get_skill_pack(skill_id)
-        if pack is None:
-            continue
+    for pack, selected_module_keys in _selected_prompt_packs(skill_ids, enabled_module_ids, project_skills):
         used_chars = 0
         source_modules: list[dict[str, Any]] = []
         root_selected = selected_module_keys is None or skill_module_key(pack.skill_id, "root") in selected_module_keys
@@ -690,8 +769,8 @@ def _compact_skill_pack_prompt_context(
                 continue
             if used_chars >= max_chars_per_pack:
                 break
-            blocks = _selected_skill_instruction_blocks(
-                module.content,
+            blocks = _module_instruction_blocks(
+                pack, module,
                 limit=max(0, min(1000, max_chars_per_pack - used_chars)),
                 include_examples=include_examples,
                 genre_id=genre_id,
@@ -730,6 +809,7 @@ def skill_pack_prompt_context(
     skill_ids: list[str],
     *,
     enabled_module_ids: list[str] | None = None,
+    project_skills: Sequence[ProjectSkill] = (),
     purpose: str | None = None,
     include_examples: bool = False,
     genre_id: str = "",
@@ -741,6 +821,7 @@ def skill_pack_prompt_context(
         return _compact_skill_pack_prompt_context(
             skill_ids,
             enabled_module_ids=enabled_module_ids,
+            project_skills=project_skills,
             purpose=purpose,
             include_examples=include_examples,
             genre_id=genre_id,
@@ -748,11 +829,7 @@ def skill_pack_prompt_context(
             max_serialized_chars=max_serialized_chars,
         )
     contexts: list[dict[str, Any]] = []
-    selected_module_keys = None if enabled_module_ids is None else {str(item).strip() for item in enabled_module_ids}
-    for skill_id in skill_ids:
-        pack = get_skill_pack(skill_id)
-        if pack is None:
-            continue
+    for pack, selected_module_keys in _selected_prompt_packs(skill_ids, enabled_module_ids, project_skills):
         module_summaries = []
         root_selected = selected_module_keys is None or skill_module_key(pack.skill_id, "root") in selected_module_keys
         root_skill = (
@@ -774,12 +851,13 @@ def skill_pack_prompt_context(
             if used_chars >= max_chars_per_pack:
                 break
             remaining = max_chars_per_pack - used_chars
-            instructions = extract_skill_instructions(
-                module.content,
+            blocks = _module_instruction_blocks(
+                pack, module,
                 limit=max(0, min(1000, remaining)),
                 include_examples=include_examples,
                 genre_id=genre_id,
             )
+            instructions = " ".join(text for _, text in blocks).strip()
             content = instructions
             used_chars += len(content)
             module_summaries.append(
@@ -814,6 +892,7 @@ def writer_skill_pack_prompt_context(
     skill_ids: list[str],
     *,
     enabled_module_ids: list[str] | None = None,
+    project_skills: Sequence[ProjectSkill] = (),
     genre_id: str = "",
     max_chars_per_pack: int = 2600,
 ) -> list[dict[str, Any]]:
@@ -844,6 +923,7 @@ def writer_skill_pack_prompt_context(
     return skill_pack_prompt_context(
         skill_ids,
         enabled_module_ids=selected_module_ids,
+        project_skills=project_skills,
         purpose="writer",
         include_examples=True,
         genre_id=canonical_novel_type_id(genre_id),

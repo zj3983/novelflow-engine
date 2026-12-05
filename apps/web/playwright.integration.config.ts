@@ -32,6 +32,7 @@ const integrationEnvironment = {
   NOVEL_AUTOGROWTH_FILE_PROJECTS_DIR: projectsRoot,
   NOVEL_AUTOGROWTH_ALLOWED_FS_ROOTS: projectsRoot,
   NOVEL_AUTOGROWTH_RUNTIME_CONFIG_PATH: path.join(configRoot, "runtime_config.json"),
+  NOVEL_AUTOGROWTH_SKILL_PACKS_DIR: path.join(configRoot, "skill-packs"),
   NOVEL_AUTOGROWTH_DB_PATH: path.join(configRoot, "integration.sqlite3"),
   NOVEL_AUTOGROWTH_CORS_ORIGINS: baseURL,
   NOVEL_AUTOGROWTH_FRONTEND_URL: baseURL,

@@ -11,6 +11,7 @@ from packages.story_core.http_retry import post_json_with_retry
 from packages.story_core.model_gateway import ModelRequest, RuntimeModelGateway
 from packages.story_core.novel_type_catalog import novel_type_prompt_context, runtime_novel_type
 from packages.story_core.opening_core_templates import opening_core_reference
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId, publication_platform_context
 from packages.story_core.runtime_config import (
     StageRuntimeSettings,
     resolve_stage_runtime,
@@ -102,6 +103,8 @@ class OpeningBrief(_StrictOpeningModel):
     schema_version: Literal["opening-brief/v1"] = "opening-brief/v1"
     mode: Literal["blank", "inspiration"] = "inspiration"
     novel_type_id: str = Field(min_length=1, max_length=100)
+    publication_platform_id: PublicationPlatformId | None = Field(default=None, exclude_if=lambda value: value is None)
+    reader_channel_id: ReaderChannelId | None = Field(default=None, exclude_if=lambda value: value is None)
     idea: str = Field(min_length=1, max_length=1000)
     working_title: str = Field(default="", max_length=120)
     target_words: int | None = Field(default=None, ge=1000, le=10000000)
@@ -309,6 +312,11 @@ class LLMOpeningDirectionGenerator:
                                    "meaning": "创作篇幅目标，不是单次输出上限"},
                 "regeneration_guidance": normalized_guidance,
             }
+            platform = publication_platform_context(
+                validated_brief.publication_platform_id, "opening", reader_channel_id=validated_brief.reader_channel_id,
+            )
+            if platform:
+                prompt_context["publication_platform"] = platform
             trope_candidates = prompt_context.get("genre_trope_templates", [])
             system_prompt = (
                 "根据给定灵感生成三个明显不同的中文网文故事核心，只返回包含 directions 的 JSON。"
@@ -326,6 +334,12 @@ class LLMOpeningDirectionGenerator:
                 "如有示例，只参考结构，不得照抄。"
                 "从给定候选中为每项选择一个 primary_trope_id；候选为空时才返回 null。"
             )
+            if platform:
+                system_prompt += (
+                    "按所选平台和读者频道安排开篇。target_audience 写这本书吸引谁，"
+                    "reader_promise 写读者会持续看到的行动和结果，opening_promise 写首章用哪件事兑现其中一部分。"
+                    "保持所选题材、作者想写的关系和已给出的创作约束。"
+                )
             system_prompt += (
                 "字段类型必须遵循输出格式；protagonist_profile 必须是文本，不能是对象。"
                 "每个候选简洁表达，避免重复背景说明。输出 JSON Schema："

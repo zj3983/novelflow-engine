@@ -13,6 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from packages.story_core.agent_base import parse_json_message_content
 from packages.story_core.http_retry import ResponseTooLargeError, RetryConfig, post_json_with_retry
 from packages.story_core.model_gateway import ModelRequest, ModelResponse, RuntimeModelGateway
+from packages.story_core.publication_platforms import (
+    PublicationPlatformId,
+    ReaderChannelId,
+    publication_platform_context,
+    render_publication_guidance,
+)
 from packages.story_core.runtime_config import StageRuntimeSettings
 
 
@@ -42,11 +48,10 @@ _MAX_REPAIR_INVALID_PAYLOAD_CHARS = 4_000
 PUBLISHING_TEXT_REQUEST_TIMEOUT_SECONDS = 70
 PUBLISHING_TEXT_MAX_RESPONSE_BYTES = 1024 * 1024
 
-_SYNOPSIS_SYSTEM_PROMPT = (
-    "你是番茄小说的出版文案编辑。只返回 JSON，不要 Markdown 或额外说明。"
+_SYNOPSIS_OUTPUT_RULES = (
+    "只返回 JSON，不要 Markdown 或额外说明。"
     "根对象必须只包含 tags、body、pattern、visual_hook。tags 为 4-8 个中文标签，"
     "body 为 200-450 个中文字符，pattern 必须选择 conflict、contrast、micro_scene 之一。"
-    "文案必须包含主角身份、核心优势、眼前危机和读者收益；选一个清晰的冲突、反差或微场景切入。"
     "不要剧透完整结局，不要堆砌设定，不要空洞反问，也不要泛泛夸赞。"
 )
 
@@ -169,6 +174,8 @@ class PublishingContext(BaseModel):
 
     title: str = Field(max_length=_MAX_TITLE_CHARS)
     novel_type: str = Field(default="", max_length=_MAX_NOVEL_TYPE_CHARS)
+    publication_platform_id: PublicationPlatformId | None = Field(default=None, exclude=True)
+    reader_channel_id: ReaderChannelId | None = Field(default=None, exclude=True)
     opening_idea: str = Field(default="", max_length=_MAX_OPENING_IDEA_CHARS)
     world_summary: str = Field(default="", max_length=_MAX_WORLD_SUMMARY_CHARS)
     protagonists: list[dict[str, str]] = Field(default_factory=list, max_length=8)
@@ -360,6 +367,20 @@ class SynopsisGenerator:
     ) -> FanqieSynopsis:
         validated_context = PublishingContext.model_validate(context)
         validated_runtime = StageRuntimeSettings.model_validate(runtime)
+        platform = publication_platform_context(
+            validated_context.publication_platform_id, "synopsis", reader_channel_id=validated_context.reader_channel_id,
+        )
+        if platform:
+            editorial_focus = (
+                "你为这部小说写简介。沿用原题材和已有故事设定。\n"
+                + render_publication_guidance(platform) + "\n"
+            )
+        else:
+            editorial_focus = (
+                "你是番茄小说的出版文案编辑。"
+                "文案必须包含主角身份、核心优势、眼前危机和读者收益；选一个清晰的冲突、反差或微场景切入。"
+            )
+        system_prompt = editorial_focus + _SYNOPSIS_OUTPUT_RULES
         prompt_context = {
             **validated_context.model_dump(mode="json"),
             "guidance": _normalize_generation_guidance(guidance),
@@ -367,7 +388,7 @@ class SynopsisGenerator:
         payload = {
             "model": validated_runtime.model,
             "messages": [
-                {"role": "system", "content": _SYNOPSIS_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(prompt_context, ensure_ascii=False)},
             ],
             "response_format": {"type": "json_object"},
@@ -390,7 +411,7 @@ class SynopsisGenerator:
                 {
                     "role": "system",
                     "content": (
-                        f"{_SYNOPSIS_SYSTEM_PROMPT} 修复上一条番茄小说简介输出。只返回符合原始 JSON 字段和约束的 JSON，"
+                        f"{system_prompt} 修复上一条小说简介输出。只返回符合原始 JSON 字段和约束的 JSON，"
                         "不要解释修复过程。"
                     ),
                 },
@@ -521,7 +542,11 @@ def _enforce_serialized_budget(data: dict[str, Any]) -> PublishingContext:
         if not _halve_optional_text(data):
             break
 
-    return PublishingContext.model_validate({"title": data["title"]})
+    return PublishingContext(
+        title=data["title"],
+        publication_platform_id=data["publication_platform_id"],
+        reader_channel_id=data["reader_channel_id"],
+    )
 
 
 def _bounded_outline_summary(outline: dict) -> dict[str, object]:
@@ -628,6 +653,8 @@ def build_publishing_context(
     data = {
         "title": title,
         "novel_type": novel_type,
+        "publication_platform_id": project.get("publication_platform_id"),
+        "reader_channel_id": project.get("reader_channel_id"),
         "opening_idea": _first_bounded_text(
             _MAX_OPENING_IDEA_CHARS, opening_brief.get("idea"), project.get("seed_outline"), state.get("outline")
         ),

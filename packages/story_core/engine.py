@@ -33,6 +33,7 @@ class ChapterBundle(BaseModel):
     quality_report: dict = Field(default_factory=dict)
     pipeline_stages: list[str] = Field(default_factory=list)
     context_snapshot_id: str = ""
+    chapter_brief_snapshot: dict = Field(default_factory=dict)
     # Preserve the exact planning consumed by the writer for candidate rechecks.
     director_artifact: dict = Field(default_factory=dict)
     # The new modular pipeline runs the ``FactExtractor`` against the

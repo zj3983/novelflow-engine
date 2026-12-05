@@ -737,12 +737,14 @@ def provider_capability_catalog(
     protocol: str,
     requested_model: str,
 ) -> Mapping[str, Any]:
-    return dict(
-        DEFAULT_MODEL_CAPABILITY_CATALOG.get(
-            (str(provider_id), str(protocol), str(requested_model)),
-            {},
-        )
-    )
+    key = (str(provider_id), str(protocol), str(requested_model))
+    if key[:2] == ("codexcli", "codex_cli"):
+        from packages.story_core.codex_cli_provider import read_codex_cli_context_window
+
+        window = read_codex_cli_context_window(key[2])
+        if window is not None:
+            return {"context_window": window}
+    return dict(DEFAULT_MODEL_CAPABILITY_CATALOG.get(key, {}))
 
 
 CatalogResolver = Callable[[str, str, str], Mapping[str, Any]]

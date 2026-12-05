@@ -11,24 +11,14 @@ from packages.story_core.relationship_graph import graph_from_character_cards
 
 def _assert_candidate_delta_evidence(candidate: Any) -> None:
     """Recheck the proposed delta against the exact prose being confirmed."""
-    from packages.story_core.continuity.delta import FactSource
-
     delta = candidate.continuity_delta
     if delta is None:
         return
     if delta.chapter_number != candidate.chapter_number:
         raise ValueError("candidate_delta_evidence_mismatch")
-    body = "".join(candidate.body.split())
-    for field in type(delta).model_fields:
-        changes = getattr(delta, field)
-        if not isinstance(changes, list):
-            continue
-        for change in changes:
-            if not isinstance(change, FactSource):
-                continue  # reference_validation is metadata, not a state change.
-            evidence = "".join(change.source_sentence.split())
-            if change.chapter_number != candidate.chapter_number or not evidence or evidence not in body:
-                raise ValueError("candidate_delta_evidence_mismatch")
+    for _, change in delta.sourced_changes():
+        if change.chapter_number != candidate.chapter_number or not change.quote_from(candidate.body):
+            raise ValueError("candidate_delta_evidence_mismatch")
 
 
 # --- Canon registry persistence --------------------------------------------
@@ -184,7 +174,7 @@ class CandidateConfirmationStoreMixin:
             or self.state().get("story_id")
             or self.root.name
         )
-        if candidate.project_id != project_id:
+        if candidate.project_id.removeprefix("file:") != project_id.removeprefix("file:"):
             raise FileNotFoundError("candidate_not_found")
         if candidate.status == "confirmed":
             return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}

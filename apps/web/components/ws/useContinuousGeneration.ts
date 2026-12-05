@@ -102,7 +102,7 @@ export function useContinuousGeneration({
   function openRequiredOutline() {
     const needsVolume = volumeWorkflowStatus === "volume_missing";
     router.push(
-      `/projects/${encodedProjectId}/outline?tab=${needsVolume ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${needsVolume ? "volume_missing" : "volume_detail_required"}`,
+      `/projects/${encodedProjectId}/outline?tab=${needsVolume ? "arcs" : "chapters"}&chapter=${nextChapterNumber}&reason=${needsVolume ? "volume_missing" : "chapter_outline_required"}`,
     );
   }
 
@@ -113,9 +113,9 @@ export function useContinuousGeneration({
       );
       return;
     }
-    if (current.stop_reason === "volume_detail_required") {
+    if (current.stop_reason === "volume_detail_required" || current.stop_reason.startsWith("chapter_outline_required:")) {
       router.replace(
-        `/projects/${encodedProjectId}/outline?tab=chapters&chapter=${current.current_chapter}&reason=volume_detail_required`,
+        `/projects/${encodedProjectId}/outline?tab=chapters&chapter=${current.current_chapter}&reason=chapter_outline_required`,
       );
       return;
     }

@@ -99,45 +99,6 @@ def _review_exception_result(name: str, exc: Exception) -> dict[str, Any]:
     }
 
 
-def _build_genre_review(
-    *,
-    body: str,
-    chapter_number: int,
-    event_plan: dict[str, Any],
-    world_facts: list[str] | None,
-    simulation_plan: dict[str, Any] | None,
-    protagonist_names: tuple[str, ...],
-    character_names: tuple[str, ...],
-    genre_context: Any,
-    dependencies: ReviewDependencies,
-    report_progress: Callable[[Any], None],
-) -> dict[str, Any]:
-    profile = dependencies.profile_for(genre_context)
-    review = getattr(profile, "review_chapter", None)
-    if not callable(review):
-        return {
-            "pass": True,
-            "scores": {},
-            "issues": [],
-            "revision_plan": [],
-            "active_genre_reviews": {},
-        }
-    genre_review_context = {
-        "chapter_number": chapter_number,
-        "body": body,
-        "event_plan": event_plan,
-        "world_facts": world_facts or [],
-        "simulation_plan": simulation_plan or {},
-        "protagonist_aliases": protagonist_names,
-        "character_names": character_names or (),
-    }
-    try:
-        return review(context=genre_review_context)
-    except Exception as exc:
-        report_progress(f"review[genre] exception: {exc}")
-        return _review_exception_result("genre", exc)
-
-
 def review_chapter_body(
     chapter_number: int,
     body: str,

@@ -288,8 +288,13 @@ class CanonService:
             counts["entity_additions"] += 1
         for update in delta.entity_updates:
             try:
+                changes = dict(update.changes)
+                observations = changes.get("feature_observations")
+                entity = self._registry.get(update.entity_id)
+                if entity and isinstance(observations, dict):
+                    changes["feature_observations"] = {**(entity.extensions.get("feature_observations") or {}), **observations}
                 self._registry.update_attributes(
-                    update.entity_id, changes=dict(update.changes or {})
+                    update.entity_id, changes=changes
                 )
             except ValueError:
                 continue

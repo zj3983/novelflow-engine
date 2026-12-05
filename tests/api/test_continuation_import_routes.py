@@ -1793,7 +1793,7 @@ def test_quick_continue_reuses_the_file_project_generation_job(
     # readiness succeeds." The first call creates the project;
     # the body generation gate blocks the actual job queue.
     assert first.status_code == 409
-    assert "chapter_outline_required" in first.json()["detail"]
+    assert first.json()["detail"] == "next_volume_required:3"
     # Look up the project_id from the session's conversion
     # metadata; the 409 body does not include the project_id
     # but the project was still created on disk.
@@ -2431,4 +2431,4 @@ def test_quick_continue_returns_409_until_bootstrap_ready(
         f"/continuation-imports/{session['session_id']}/quick-continue", json={}
     )
     assert response.status_code == 409
-    assert "chapter_outline_required" in response.json()["detail"]
+    assert response.json()["detail"] == "next_volume_required:3"

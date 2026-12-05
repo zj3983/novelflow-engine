@@ -60,7 +60,7 @@ from packages.story_core.attribute_allocation import (
 )
 from packages.story_core.chapter_continuity import build_continuity_interface
 from packages.story_core.book_style import book_writing_preferences
-from packages.story_core.chapter_history import replace_chapter_record
+from packages.story_core.chapter_history import prose_chapter_summary, replace_chapter_record, uses_modular_memory
 from packages.story_core.chapter_length_policy import (
     CHAPTER_HARD_MAX_CHARS,
     CHAPTER_HARD_MIN_CHARS,
@@ -568,6 +568,10 @@ def _explicit_blocking_findings(quality_report: Any) -> list[dict[str, Any]]:
     if not isinstance(quality_report, dict):
         return []
     findings: list[dict[str, Any]] = []
+    contextual = quality_report.get("contextual_prose_review")
+    if isinstance(contextual, dict):
+        findings.extend(item for item in contextual.get("issues") or []
+                        if isinstance(item, dict) and item.get("blocking") is True)
     writing_review = quality_report.get("writing_review")
     if isinstance(writing_review, dict):
         for item in writing_review.get("blocking") or []:
@@ -3020,7 +3024,8 @@ class FileProjectStore(
             {
                 "chapter_number": chapter_number,
                 "summary": summary_payload["summary"],
-                "impact": summary_payload.get("next_focus") or repaired["next_outline"],
+                "impact": (summary_payload["summary"] if uses_modular_memory(repaired)
+                           else summary_payload.get("next_focus") or repaired["next_outline"]),
             },
             limit=240,
         )
@@ -3614,6 +3619,11 @@ class FileProjectStore(
         chapter_number = int(chapter.get("chapter_number") or 0)
         summary = dict(chapter.get("chapter_summary") or {})
         title = str(chapter.get("chapter_title") or summary.get("chapter_title") or f"Chapter {chapter_number}")
+        if uses_modular_memory(chapter):
+            body = chapter.get("body")
+            if body is None:
+                body = self.chapter_store.read_chapter_body(chapter_number)
+            return prose_chapter_summary(chapter_number, title, body or "", chapter.get("continuity_delta"))
         summary_text = self._compact_text(summary.get("summary"), 320)
         if self._is_placeholder_text(summary_text):
             chapter_intent = chapter.get("chapter_intent") or {}
@@ -3884,7 +3894,8 @@ class FileProjectStore(
             and str(move.get("kind") or "character").strip().lower() == "character"
             and str(move.get("name") or "").strip()
         ]
-        if directed_names:
+        modular = uses_modular_memory(chapter)
+        if directed_names and not modular:
             return self._merge_unique([], directed_names, limit=16)
         text = "\n".join(
             [
@@ -3894,8 +3905,11 @@ class FileProjectStore(
             ]
         )
         names: list[str] = []
+        if modular:
+            text = str(chapter.get("body") or "")
         project = self.project()
         candidates = [
+            *(chapter.get("character_cards") or [] if modular else []),
             *(state.get("characters", []) if isinstance(state.get("characters"), list) else []),
             *(
                 project.get("character_profiles", [])
@@ -3935,6 +3949,8 @@ class FileProjectStore(
         information surfaces rather than named people. They still need cards so
         later simulation can remember their boundaries.
         """
+        if uses_modular_memory(chapter):
+            return []
         chapter_number = int(chapter.get("chapter_number") or 0)
         text = "\n".join(
             [
@@ -4291,8 +4307,9 @@ class FileProjectStore(
             normalized_world.continuity_facts,
             chapter_number=chapter_number,
             facts=summary["facts"],
-            replace_chapter=((chapter.get("quality_report") or {}).get("review_repair") or {}).get("fact_review") == "completed"
-                and ((chapter.get("quality_report") or {}).get("candidate_semantic_review") or {}).get("status") in {"completed", "no_changes"},
+            replace_chapter=uses_modular_memory(chapter) or (
+                ((chapter.get("quality_report") or {}).get("review_repair") or {}).get("fact_review") == "completed"
+                and ((chapter.get("quality_report") or {}).get("candidate_semantic_review") or {}).get("status") in {"completed", "no_changes"}),
         )
         foreshadowing = self._parse_foreshadowing_ledger(synced.get("foreshadowing"))
         reconciled_foreshadowing = reconcile_foreshadowing(
@@ -4347,9 +4364,10 @@ class FileProjectStore(
             "resolved_threads": summary["resolved_threads"],
         }
         is_game_story = self._is_game_story_payload(current_project, synced)
+        legacy_game_tracking = is_game_story and not uses_modular_memory(chapter)
         protagonist_card = (
             self._protagonist_character_card(synced, current_project)
-            if is_game_story
+            if legacy_game_tracking
             else None
         )
         protagonist_cards = [protagonist_card] if protagonist_card else []
@@ -4406,7 +4424,8 @@ class FileProjectStore(
             limit=240,
         )
         if is_game_story:
-            self._sync_time_state_after_chapter(synced, current_project, chapter)
+            if legacy_game_tracking:
+                self._sync_time_state_after_chapter(synced, current_project, chapter)
             synced["world_snapshot"]["time_state"] = deepcopy(synced.get("time_state") or {})
         else:
             synced.pop("time_state", None)
@@ -5086,13 +5105,19 @@ class FileProjectStore(
         return OpeningDirectionSet.model_validate(self._read_json(path, {})).model_dump(mode="json")
 
     def opening_setup(self) -> dict[str, Any]:
+        from packages.story_core.opening_build.runtime import enabled as opening_enabled
+
         project = self.project()
         candidates = self.opening_directions()
         project_id = str(project.get("project_id") or self.root.name)
         public_project_id = project_id if project_id.startswith("file:") else f"file:{project_id}"
         selected_id = str((candidates or {}).get("selected_id") or "")
         pipeline_stage = str(project.get("pipeline_stage") or "idea_pending")
-        next_page = "outline" if selected_id or pipeline_stage == "outlining" else "setup"
+        current_chapter = int(self.state().get("current_chapter") or 0) if selected_id else 0
+        if opening_enabled(self) or (selected_id and current_chapter == 0):
+            next_page = "build"
+        else:
+            next_page = "outline" if selected_id or pipeline_stage == "outlining" else "setup"
         return {
             "brief": self.opening_brief(),
             "directions": list((candidates or {}).get("directions") or []),
@@ -5554,6 +5579,8 @@ class FileProjectStore(
                 )
         return OutlinePlanningBrief(
             novel_type_id=novel_type_id,
+            publication_platform_id=project.get("publication_platform_id"),
+            reader_channel_id=project.get("reader_channel_id"),
             title=str(project.get("title") or ""),
             overall_context=dict(outline.get("overall") or {}),
             opening_direction=self._planning_opening_direction(project, outline),
@@ -5624,6 +5651,7 @@ class FileProjectStore(
                 ]
             ),
             enabled_skill_ids=resolve_enabled_skill_ids(project, state),
+            project_skills=project.get("project_skills", []),
             enabled_skill_module_ids=resolve_enabled_skill_module_ids(project, state),
         )
 
@@ -7261,6 +7289,17 @@ class FileProjectStore(
             )
             raise
 
+        if uses_modular_memory(chapter):
+            from packages.story_core.candidate_semantics import verify_memory_before_commit
+            verify_memory_before_commit(self, chapter)
+            if isinstance(updated_story, dict):
+                # The generator saw a chapter-specific selection. Apply verified changes to
+                # the full chapter-start ledgers when saving, including on historical rewrites.
+                baseline = self._state_before_chapter(chapter_number)
+                updated_story = {**updated_story, **{
+                    field: baseline.get(field, [])
+                    for field in ("continuity_facts", "world_facts", "characters", "foreshadowing")
+                }}
         historical_foreshadowing = (
             self._historical_foreshadowing_for_rewrite(chapter)
             if operation == "regenerate"
@@ -7471,13 +7510,6 @@ class FileProjectStore(
         state = self._generation_state(self.state())
         project = self.project()
         target_chapter = int(state.get("current_chapter") or 0) + 1
-        # Outline first: a missing chapter outline is the cheapest,
-        # most actionable gate.  Only after the outline is present
-        # do we require the volume-level design (which needs a
-        # separate "design next volume" click on the outline page).
-        outline_status = self.rolling_fill_status(target_chapter)
-        if outline_status.get("status") not in {"present", "legacy"}:
-            raise ValueError(f"chapter_outline_required:{target_chapter}")
         self.require_volume_detail_for_prose(target_chapter)
         chapter_direction = self._resolve_chapter_direction(state, project, target_chapter, chapter_direction_id)
         if chapter_direction:
@@ -7576,7 +7608,7 @@ class FileProjectStore(
             or self.state().get("story_id")
             or self.root.name
         )
-        if candidate.project_id != project_id:
+        if candidate.project_id.removeprefix("file:") != project_id.removeprefix("file:"):
             raise FileNotFoundError("candidate_not_found")
         if candidate.status == "confirmed":
             return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
@@ -7588,6 +7620,7 @@ class FileProjectStore(
         if not payload:
             raise ValueError("candidate_submission_payload_missing")
         payload["body"] = candidate.body
+        payload["continuity_delta"] = candidate.continuity_delta.model_dump(mode="json") if candidate.continuity_delta else None
         payload["chapter_title"] = candidate.chapter_title or payload.get("chapter_title")
         _assert_explicit_quality_blocking(candidate.quality_report, operation=candidate.operation)
         _assert_explicit_quality_blocking(payload.get("quality_report"), operation=candidate.operation)
@@ -8727,66 +8760,6 @@ class FileProjectStore(
             chapter_number=target,
         )
 
-    def rolling_fill_status(self, target_chapter: int) -> dict[str, Any]:
-        """Pure-read rolling-fill status for ``target_chapter``.
-
-        Returns a dict matching the ``rolling_fill`` field on the
-        writing packet. No side effects: this method does not call the
-        generator or write any chapter. The API uses this for the
-        ``GET /outline/rolling-fill-status`` endpoint so the frontend
-        can poll without triggering accidental fills.
-
-        The status enum:
-
-        * ``"present"`` — a rolling chapter exists on disk.
-        * ``"missing"`` — neither rolling nor legacy outline has the
-          chapter; a fill is needed before body generation.
-        * ``"legacy"`` — the legacy outline has the chapter; no rolling
-          fill needed but the rolling file is empty for this chapter.
-        * ``"failed"`` — the most recent fill log row failed; the
-          operator (or the user) needs to retry.
-        """
-        target = int(target_chapter)
-        if target < 1:
-            raise ValueError("rolling_fill_invalid_target_chapter")
-        next_chapter_outline_source: str | None = None
-        rolling_fill_status_name = "missing"
-        filled_chapter_numbers: list[int] = []
-        error_message: str = ""
-        rolling_store = RollingOutlineStore(self.root)
-        if rolling_store.read_chapter(target):
-            next_chapter_outline_source = "rolling"
-            rolling_fill_status_name = "present"
-        else:
-            outline = self.project_outline()
-            chapters = outline.get("chapters") if isinstance(outline, dict) else None
-            if isinstance(chapters, list):
-                for chapter in chapters:
-                    if (
-                        isinstance(chapter, dict)
-                        and chapter.get("chapter_number") == target
-                    ):
-                        next_chapter_outline_source = "legacy"
-                        rolling_fill_status_name = "legacy"
-                        break
-        fill_log = self._read_rolling_fill_log()
-        if isinstance(fill_log, dict) and fill_log.get("last_status") == "failed":
-            rolling_fill_status_name = "failed"
-            error_message = str(fill_log.get("last_error") or "")
-            last_numbers = fill_log.get("last_chapter_numbers")
-            if isinstance(last_numbers, list):
-                filled_chapter_numbers = [
-                    int(n) for n in last_numbers
-                    if isinstance(n, int) and not isinstance(n, bool)
-                ]
-        return {
-            "status": rolling_fill_status_name,
-            "chapter_number": target,
-            "source": next_chapter_outline_source,
-            "filled_chapter_numbers": filled_chapter_numbers,
-            "error": error_message,
-        }
-
     def _prompt_plan_from_chapter(self, chapter: dict[str, Any]) -> dict[str, Any]:
         plan: dict[str, Any] = {}
         for key in (
@@ -8932,6 +8905,47 @@ class FileProjectStore(
         with prompt_template_scope(self.prompt_template_object, self.prompt_template_source):
             return self._prompt_preview(chapter_number)
 
+    def _add_chapter_brief_preview(self, target, chapter, story, modules, prompts):
+        from packages.story_core.agents.pipeline import prepare_chapter_inputs
+
+        snapshot = chapter.get("chapter_brief_snapshot")
+        source = "chapter.chapter_brief_snapshot"
+        if not snapshot and not chapter:
+            pending = self.candidate_store.list(chapter_number=target)
+            snapshot = next((c.submission_payload["chapter_brief_snapshot"] for c in reversed(pending)
+                             if c.status == "pending" and c.submission_payload.get("chapter_brief_snapshot")), None)
+            source = "candidate.chapter_brief_snapshot"
+            if not snapshot:
+                try:
+                    _, snapshot = prepare_chapter_inputs(self.root, target, self._load_canon_registry(), story=story)
+                except ValueError as exc:
+                    if str(exc).startswith("opening_"):
+                        return
+                    raise
+                source = "prepared_chapter_brief"
+        if not snapshot:
+            return
+        brief_id = snapshot["chapter_brief_id"]
+        modules.insert(0, self._prompt_entry(key="chapter_brief", title="本章共享资料", agent="context",
+            stage="章前取材", content=snapshot["chapter_brief"], source=source,
+            description=f"截至第{target - 1}章。资料编号 {brief_id}"))
+        log = self.prompt_call_log()
+        calls = {row["purpose"]: row for row in log.list(chapter_number=target)
+                 if row.get("chapter_brief_id") == brief_id and row["status"] == "succeeded"}
+        for key, purpose, label in (("director_plan", "director", "导演"), ("writer_body", "writer", "写手"),
+                                    ("review_agents", "consistency", "事实审稿")):
+            entry = next(item for item in prompts if item["key"] == key)
+            call = calls.get(purpose)
+            if call:
+                content = log.get(call["call_id"])["user_prompt"]
+                entry.update(title=label + "实际调用", description="使用这份章前资料的最近一次成功请求。",
+                             source="prompt_calls/" + call["call_id"])
+            else:
+                content = snapshot["chapter_brief"]
+                entry.update(title=label + "章前资料预览", description="该阶段的完整请求随实际调用记录。",
+                             source=source)
+            entry.update(content=content, chars=len(content), module_keys=["chapter_brief"], chapter_brief_id=brief_id)
+
     def _prompt_preview(self, chapter_number: int | None = None) -> dict[str, Any]:
         from packages.story_core.orchestrator import (
             StoryOrchestrator,
@@ -9025,6 +9039,7 @@ class FileProjectStore(
         ):
             skill_context = skill_pack_prompt_context(
                 enabled_skill_ids,
+                project_skills=story.project_skills,
                 enabled_module_ids=enabled_skill_module_ids,
                 purpose=purpose,
                 max_chars_per_pack=2600,
@@ -9254,6 +9269,7 @@ class FileProjectStore(
             entry["genre_stage"] = genre_stage
             entry["genre_stage_modules"] = list(profile.modules_for(genre_stage))
 
+        self._add_chapter_brief_preview(target, chapter, story, modules, prompts)
         return {
             "schema_version": "file-project-prompt-preview/v1",
             "project_id": self.project().get("project_id") or self.root.name,

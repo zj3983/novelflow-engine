@@ -45,6 +45,52 @@ def test_fact_extractor_returns_empty_delta_for_empty_body():
     assert delta.reference_validation == []
 
 
+def test_declared_mark_is_recorded_on_its_item_even_if_director_requested_a_card():
+    from packages.story_core.agents.contracts import DirectorArtifact, EntityRequirement
+    from packages.story_core.agents.pipeline import _canon_view_for
+    from packages.story_core.canon.registry import CanonRegistry
+    from packages.story_core.canon.service import CanonService
+
+    registry = CanonRegistry()
+    lamp = registry.add_item(name="铜灯座", aliases=["旧灯"], lifecycle="active",
+        extensions={"features": ["迟霜灯纹", "边印"], "feature_observations": {"边印": "边印上有两道划痕。"}})
+    service = CanonService(registry=registry, designer=None)
+    plan = DirectorArtifact(chapter_number=7, chapter_goal="验灯", opening_state="开匣", ending_state="收灯",
+                            scene_beats=[], entity_requirements=[
+        EntityRequirement(kind="item", name="迟霜灯纹"), EntityRequirement(kind="item", name="回纹牌")])
+    sentence = "她转过旧灯，迟霜灯纹的缺口朝着南边。"
+    context = _context(sentence + "回纹牌搁在桌上。", chapter_number=7,
+                       canon_view=_canon_view_for(service), director_artifact=plan)
+    delta = FactExtractor().extract(context)
+    assert [row.canonical_name for row in delta.entity_additions] == ["回纹牌"]
+    assert [(row.entity_id, row.source_sentence) for row in delta.entity_updates] == [(lamp.entity_id, sentence)]
+    service.apply_delta(delta)
+    assert registry.resolve("迟霜灯纹", "item") is None
+    assert registry.get(lamp.entity_id).extensions["feature_observations"] == {
+        "边印": "边印上有两道划痕。", "迟霜灯纹": sentence}
+    assert not FactExtractor().extract(_context("她只是把旧灯点亮。", canon_view=_canon_view_for(service),
+                                                director_artifact=plan)).entity_updates
+
+
+@pytest.mark.parametrize("quote", ["复验后，她看清缺口朝南。", "", "她其实看见了两道裂缝。"])
+def test_feature_observation_uses_verified_final_passage_even_with_a_pronoun(quote):
+    class FeatureReview:
+        def complete(self, request):
+            assert request.operation == "item_feature_observations"
+            assert body in request.prompt
+            return {"observations": [{"index": 1, "quote": quote}]}
+
+    body = "她望着铜灯座，迟霜灯纹仍模糊不清。\n\n复验后，她看清缺口朝南。"
+    view = {"by_id": {"lamp": {"kind": "item", "canonical_name": "铜灯座", "attributes": {"features": ["迟霜灯纹"]}}}}
+    extractor = FactExtractor(feature_runtime=FeatureReview())
+    if quote and quote not in body:
+        with pytest.raises(ValueError, match="item_feature_observations_unverified"):
+            extractor.extract(_context(body, canon_view=view))
+    else:
+        changes = extractor.extract(_context(body, canon_view=view)).entity_updates
+        assert [(row.entity_id, row.source_sentence) for row in changes] == ([("lamp", quote)] if quote else [])
+
+
 def test_fact_extractor_detects_named_inventory_gain_deterministically():
     body = "林昭获得一把生锈的铁剑。"
     canon_view = {

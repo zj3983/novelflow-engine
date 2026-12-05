@@ -7,13 +7,16 @@ from fastapi import APIRouter, Body, HTTPException
 from pydantic import BaseModel
 
 from packages.story_core.skill_packs import (
+    default_skill_modules,
     get_skill_pack,
     import_skill_pack_from_path,
     import_skill_pack_from_zip,
     list_skill_packs,
     normalize_skill_id,
+    save_default_skill_modules,
     uninstall_skill_module,
     uninstall_skill_pack,
+    without_installed_skill,
 )
 from packages.story_core.narrative_enhancements import (
     NARRATIVE_ENHANCEMENT_REQUIREMENTS,
@@ -21,6 +24,7 @@ from packages.story_core.narrative_enhancements import (
 )
 
 from apps.api.fs_access import require_allowed_path
+from apps.api.routes import stories
 
 
 router = APIRouter()
@@ -28,6 +32,10 @@ router = APIRouter()
 
 class ImportSkillPackRequest(BaseModel):
     source_path: str
+
+
+class DefaultSkillSelection(BaseModel):
+    enabled_skill_module_ids: list[str]
 
 
 def _pack_summary(pack) -> dict[str, Any]:
@@ -58,7 +66,31 @@ def _pack_detail(pack) -> dict[str, Any]:
     return data
 
 
+def _clear_database_references(result: dict[str, Any]) -> dict[str, Any]:
+    affected = result["affected_project_ids"]
+    for project in stories.store.list_projects():
+        selection = project.enabled_skill_ids, project.enabled_skill_module_ids
+        updated = without_installed_skill(*selection, result["skill_id"], result.get("module_id"))
+        if selection != updated:
+            project.enabled_skill_ids, project.enabled_skill_module_ids = updated
+            stories.store.update_project(project)
+            affected.append(project.project_id)
+    return {**result, "affected_project_count": len(affected)}
+
+
 def init_skill_pack_routes() -> APIRouter:
+    @router.get("/skill-pack-defaults")
+    def get_defaults() -> DefaultSkillSelection:
+        return DefaultSkillSelection(enabled_skill_module_ids=default_skill_modules())
+
+    @router.put("/skill-pack-defaults")
+    def update_defaults(payload: DefaultSkillSelection) -> DefaultSkillSelection:
+        try:
+            selected = save_default_skill_modules(payload.enabled_skill_module_ids)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return DefaultSkillSelection(enabled_skill_module_ids=selected)
+
     @router.get("/skill-packs")
     def list_registered_skill_packs() -> list[dict[str, Any]]:
         return [_pack_summary(pack) for pack in list_skill_packs()]
@@ -93,7 +125,7 @@ def init_skill_pack_routes() -> APIRouter:
     @router.delete("/skill-packs/{skill_id}")
     def uninstall_registered_skill_pack(skill_id: str) -> dict[str, Any]:
         try:
-            return uninstall_skill_pack(skill_id)
+            return _clear_database_references(uninstall_skill_pack(skill_id))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, OSError) as exc:
@@ -102,7 +134,7 @@ def init_skill_pack_routes() -> APIRouter:
     @router.delete("/skill-packs/{skill_id}/modules/{module_id}")
     def uninstall_registered_skill_module(skill_id: str, module_id: str) -> dict[str, Any]:
         try:
-            return uninstall_skill_module(skill_id, module_id)
+            return _clear_database_references(uninstall_skill_module(skill_id, module_id))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, OSError) as exc:

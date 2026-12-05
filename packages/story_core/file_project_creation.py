@@ -22,7 +22,8 @@ from packages.story_core.narrative_enhancements import (
 )
 from packages.story_core.novel_type_catalog import resolve_novel_type_id, runtime_novel_type
 from packages.story_core.project_outline import normalize_project_outline
-from packages.story_core.skill_packs import get_skill_pack, skill_module_key
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
+from packages.story_core.skill_packs import get_skill_pack, new_book_skill_selection, skill_module_key
 
 
 PROJECT_ID_PATTERN = re.compile(r"p-[A-Za-z0-9-]+")
@@ -35,6 +36,8 @@ class FileProjectCreateSpec(BaseModel):
     mode: Literal["blank", "inspiration"]
     title: str = Field(default="", max_length=120)
     novel_type_id: str
+    publication_platform_id: PublicationPlatformId | None = None
+    reader_channel_id: ReaderChannelId | None = None
     idea: str = Field(default="", max_length=1000)
     narrative_enhancement_ids: list[str] = Field(default_factory=list, max_length=8)
     target_words: int | None = Field(default=None, ge=1000, le=10000000)
@@ -95,9 +98,9 @@ def _write_json(path: Path, payload: Any) -> None:
 
 
 def _narrative_skill_selection(spec: FileProjectCreateSpec) -> tuple[list[str], list[str]]:
-    enabled_skill_ids = list(spec.narrative_enhancement_ids)
-    enabled_module_ids: list[str] = []
-    for enhancement_id in enabled_skill_ids:
+    default_ids, enabled_module_ids = new_book_skill_selection()
+    enabled_skill_ids = list(dict.fromkeys([*default_ids, *spec.narrative_enhancement_ids]))
+    for enhancement_id in spec.narrative_enhancement_ids:
         pack = get_skill_pack(enhancement_id)
         availability = inspect_narrative_enhancement(enhancement_id, pack)
         if not availability.available:
@@ -141,11 +144,11 @@ def _narrative_skill_selection(spec: FileProjectCreateSpec) -> tuple[list[str], 
             for module in pack.modules
             if module.module_id != "root"
         )
-    return enabled_skill_ids, enabled_module_ids
+    return enabled_skill_ids, list(dict.fromkeys(enabled_module_ids))
 
 
-def _project_payload(project_id: str, spec: FileProjectCreateSpec) -> dict[str, Any]:
-    enabled_skill_ids, enabled_module_ids = _narrative_skill_selection(spec)
+def _project_payload(project_id: str, spec: FileProjectCreateSpec, selection: tuple[list[str], list[str]]) -> dict[str, Any]:
+    enabled_skill_ids, enabled_module_ids = selection
     return {
         "project_id": project_id,
         "title": spec.title or "未命名作品",
@@ -153,7 +156,7 @@ def _project_payload(project_id: str, spec: FileProjectCreateSpec) -> dict[str, 
         "world_summary": "",
         "current_focus": "",
         "author_constraints": list(spec.author_constraints),
-        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words")
+        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words", "publication_platform_id", "reader_channel_id")
            if getattr(spec, key) is not None},
         "character_profiles": [],
         "relationship_graph": [],
@@ -166,11 +169,11 @@ def _project_payload(project_id: str, spec: FileProjectCreateSpec) -> dict[str, 
     }
 
 
-def _state_payload(project_id: str, spec: FileProjectCreateSpec) -> dict[str, Any]:
+def _state_payload(project_id: str, spec: FileProjectCreateSpec, selection: tuple[list[str], list[str]]) -> dict[str, Any]:
     novel_type = runtime_novel_type(spec.novel_type_id)
     if novel_type is None:
         raise ValueError("invalid_novel_type")
-    enabled_skill_ids, enabled_module_ids = _narrative_skill_selection(spec)
+    enabled_skill_ids, enabled_module_ids = selection
     state = StoryState(
         story_id=f"file:{project_id}",
         outline="",
@@ -193,7 +196,7 @@ def _opening_brief_payload(spec: FileProjectCreateSpec) -> dict[str, Any]:
         "novel_type_id": spec.novel_type_id,
         "idea": idea,
         "working_title": spec.title,
-        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words")
+        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words", "publication_platform_id", "reader_channel_id")
            if getattr(spec, key) is not None},
         **({"author_constraints": list(spec.author_constraints)} if spec.author_constraints else {}),
     }
@@ -203,6 +206,7 @@ def _write_project_files(
     root: Path,
     project_id: str,
     spec: FileProjectCreateSpec,
+    selection: tuple[list[str], list[str]],
 ) -> None:
     for relative_path in (
         ".story-system/chapters",
@@ -214,8 +218,8 @@ def _write_project_files(
     ):
         (root / relative_path).mkdir(parents=True, exist_ok=True)
 
-    project = _project_payload(project_id, spec)
-    state = _state_payload(project_id, spec)
+    project = _project_payload(project_id, spec, selection)
+    state = _state_payload(project_id, spec, selection)
     outline = normalize_project_outline({})
     master_setting = {
         "schema_version": "story-system-master-setting/v1",
@@ -238,6 +242,7 @@ def _validate_created_project(
     root: Path,
     project_id: str,
     spec: FileProjectCreateSpec,
+    selection: tuple[list[str], list[str]],
 ) -> None:
     required_directories = (
         ".story-system/chapters",
@@ -262,9 +267,9 @@ def _validate_created_project(
     state = _read_json(root / ".webnovel/state.json")
     outline = _read_json(root / ".webnovel/outline.json")
     master_setting = _read_json(root / ".story-system/MASTER_SETTING.json")
-    if project != _project_payload(project_id, spec):
+    if project != _project_payload(project_id, spec, selection):
         raise ValueError("invalid_project_payload")
-    if state != _state_payload(project_id, spec):
+    if state != _state_payload(project_id, spec, selection):
         raise ValueError("invalid_story_state")
     if outline != normalize_project_outline({}):
         raise ValueError("invalid_project_outline")
@@ -356,8 +361,9 @@ def create_file_project(
     project_id = (project_id_factory or (lambda: f"p-{uuid4().hex}"))()
 
     def write(root: Path) -> None:
-        _write_project_files(root, project_id, spec)
-        _validate_created_project(root, project_id, spec)
+        selection = _narrative_skill_selection(spec)
+        _write_project_files(root, project_id, spec, selection)
+        _validate_created_project(root, project_id, spec, selection)
 
     final_root = write_file_project_atomically(export_root, project_id, write)
     route_id = quote(f"file:{project_id}", safe="")

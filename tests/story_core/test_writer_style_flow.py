@@ -138,19 +138,27 @@ class _WriterRuntime:
         return SimpleNamespace(text="陈砺趴在板上，伸手捞住木箱。", finish_reason="stop")
 
 
-def test_next_continuous_and_rewrite_writer_calls_read_current_voice(tmp_path: Path) -> None:
+def test_next_continuous_and_rewrite_writer_calls_read_current_voice(tmp_path: Path, monkeypatch) -> None:
     _project(tmp_path)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+
+    def offline(request, timeout):
+        raise TimeoutError()
+
+    monkeypatch.setattr("urllib.request.urlopen", offline)
     runtime = _WriterRuntime()
-    run_writer(project_root=tmp_path, chapter_number=2, director_artifact=_artifact(), runtime=runtime)
-    FileProjectStore(tmp_path).update_project({"world_blueprint": {"writing_guidance": "UPDATED-VOICE"}})
-    run_writer(project_root=tmp_path, chapter_number=3, director_artifact=_artifact(3), runtime=runtime)
-    run_writer(project_root=tmp_path, chapter_number=1, director_artifact=_artifact(1), runtime=runtime,
-               rewrite_guidance="ONE-OFF-REWRITE")
+    runtimes = {"runtime": runtime, "consistency_runtime": SimpleNamespace(complete=lambda _: {"issues": []})}
+    run_writer(project_root=tmp_path, chapter_number=2, director_artifact=_artifact(), **runtimes)
+    FileProjectStore(tmp_path).update_project({"world_blueprint": {"writing_guidance": "UPDATED-VOICE，联网融梗"}})
+    run_writer(project_root=tmp_path, chapter_number=3, director_artifact=_artifact(3), **runtimes)
+    run_writer(project_root=tmp_path, chapter_number=1, director_artifact=_artifact(1), **runtimes,
+               rewrite_guidance="ONE-OFF-REWRITE，本章不要联网")
     assert "GUIDANCE-MARKER" in runtime.prompts[0]
     assert "UPDATED-VOICE" in runtime.prompts[1]
     assert "GUIDANCE-MARKER" not in runtime.prompts[1]
     assert "UPDATED-VOICE" in runtime.prompts[2]
     assert "ONE-OFF-REWRITE" in runtime.prompts[2]
+    assert ["## 联网融梗参考" in prompt for prompt in runtime.prompts] == [False, True, False]
     assert all("REFERENCE-MARKER" in prompt for prompt in runtime.prompts)
 
 

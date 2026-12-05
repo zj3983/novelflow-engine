@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Any, Iterable
 
 from packages.story_core.outline_planning import apply_chapter_contract_policy
-from packages.story_core.volume_outline import volume_detail_batches_for_missing
+from packages.story_core.volume_outline import chapter_has_plot_detail, has_outline_text, volume_detail_batches_for_missing
 
 
 class RollingPlanError(ValueError):
@@ -73,7 +73,7 @@ def rolling_chapter_to_outline_entry(
     generation contexts still consume the older ``goal/action/payoff``
     fields. Keeping the conversion here gives both paths the same view.
     """
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or not chapter_has_plot_detail(payload):
         return {}
     try:
         chapter_number = int(payload.get("chapter_number") or 0)
@@ -83,11 +83,11 @@ def rolling_chapter_to_outline_entry(
         return {}
 
     raw_cast = payload.get("cast") if isinstance(payload.get("cast"), list) else []
-    cast_names = [
-        str(item.get("name") or "").strip()
-        for item in raw_cast
-        if isinstance(item, dict) and str(item.get("name") or "").strip()
-    ]
+    cast_names = []
+    for member in raw_cast:
+        name = member.get("name") if isinstance(member, dict) else member
+        if isinstance(name, str) and name.strip():
+            cast_names.append(name.strip())
     scenes = payload.get("scenes") if isinstance(payload.get("scenes"), list) else []
     action_parts: list[str] = []
     for scene in scenes:
@@ -104,19 +104,27 @@ def rolling_chapter_to_outline_entry(
         if beat:
             action_parts.append(beat)
 
-    chapter_goal = str(payload.get("chapter_goal") or "").strip()
+    payoff = payload.get("payoff_contract") if isinstance(payload.get("payoff_contract"), dict) else {}
+    sop = payload.get("chapter_sop") if isinstance(payload.get("chapter_sop"), dict) else {}
+
+    def plot_text(*values: str | None) -> str:
+        return next((value.strip() for value in values if value and has_outline_text(value)), "")
+
+    chapter_goal = plot_text(payload.get("chapter_goal"), payload.get("goal"), payoff.get("need"), sop.get("opening_carry"))
     return {
         **payload,
         "number": chapter_number,
         "chapter_number": chapter_number,
-        "summary": chapter_goal,
+        "summary": plot_text(payload.get("summary"), chapter_goal),
         "goal": chapter_goal,
-        "obstacle": str(payload.get("core_conflict") or "").strip(),
-        "action": "；".join(action_parts),
-        "payoff": str(payload.get("gain") or "").strip(),
+        "obstacle": plot_text(payload.get("core_conflict"), payload.get("obstacle"), payoff.get("pressure")),
+        "action": "；".join(action_parts) or plot_text(payload.get("action")),
+        "turn": plot_text(payload.get("turn"), sop.get("turn")),
+        "payoff": plot_text(payload.get("gain"), payload.get("payoff"), payoff.get("concrete_reward")),
         "emotional_change": str(payload.get("emotional_change") or (base_entry or {}).get("emotional_change") or "").strip(),
+        "must_include": payload.get("must_include", (base_entry or {}).get("must_include", [])),
         "must_not_write": payload.get("must_not_write", (base_entry or {}).get("must_not_write", [])),
-        "ending_hook": str(payload.get("hook") or "").strip(),
+        "ending_hook": plot_text(payload.get("hook"), payload.get("ending_hook"), sop.get("ending_hook")),
         "cast_cards": raw_cast,
         "cast": cast_names,
     }
@@ -316,6 +324,9 @@ def validate_rolling_chapter(
                     f"rolling_chapter_scene_field_blank: "
                     f"index={index} field={field}"
                 )
+
+    if not chapter_has_plot_detail(payload):
+        raise RollingValidationError("rolling_chapter_plot_detail_missing")
 
     try:
         return apply_chapter_contract_policy(

@@ -12,10 +12,12 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+from packages.story_core.skill_packs import ProjectSkill
 from packages.story_core.chapter_length_policy import (
     acceptance_chars as default_acceptance_chars,
     target_chars as default_target_chars,
 )
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 
 
 # --- Director ----------------------------------------------------------------
@@ -115,6 +117,7 @@ class OutlineExecutionContract(BaseModel):
     mid_feedback: str = ""
     planned_turn: str = ""
     payoff_contract: dict[str, str] = Field(default_factory=dict)
+    must_include: list[str] = Field(default_factory=list)
     must_not_write: list[str] = Field(default_factory=list)
 
 
@@ -172,10 +175,13 @@ class WriterRequest(BaseModel):
     # length ranges to keep prose on the hard production target.
     project_title: str = ""
     genre: str = ""
+    publication_platform_id: PublicationPlatformId | None = None
+    reader_channel_id: ReaderChannelId | None = None
     writing_style: str = ""
     writing_guidance: str = ""
     writing_reference: str = ""
     rewrite_guidance: str = ""
+    revision_source_body: str = ""
     target_chars: dict[str, int] = Field(
         default_factory=default_target_chars
     )
@@ -185,6 +191,8 @@ class WriterRequest(BaseModel):
     repair_length: bool = False
     draft_token_budget: dict = Field(default_factory=dict)
     previous_tail: str = ""
+    chapter_brief: str = ""
+    chapter_brief_id: str = ""
     continuity_facts: list[Any] = Field(default_factory=list)
     # Kept for compatibility with older direct WriterRequest callers. The
     # modular production path deliberately leaves this empty: Writer reads
@@ -194,6 +202,7 @@ class WriterRequest(BaseModel):
     entity_cards: list[dict] = Field(default_factory=list)
     world_rules: list[Any] = Field(default_factory=list)
     craft_modules: list[dict] = Field(default_factory=list)
+    project_skills: list[ProjectSkill] = Field(default_factory=list, exclude=True)
     enabled_skill_ids: list[str] = Field(default_factory=list)
     # None is a legacy pack-level selection; [] is an explicit module disable.
     enabled_skill_module_ids: list[str] | None = None

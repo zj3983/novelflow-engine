@@ -240,9 +240,16 @@ def test_volume_lookup_helpers_find_containing_and_successor_volumes() -> None:
         (
             [arc_payload(arc_id="second", start_chapter=61, end_chapter=120)],
             61,
-            list(range(61, 76)),
+            list(range(62, 76)),
             60,
             "detail_partial",
+        ),
+        (
+            [arc_payload(arc_id="second", start_chapter=61, end_chapter=120)],
+            61,
+            [61],
+            60,
+            "ready_to_write",
         ),
         (
             [arc_payload(arc_id="second", start_chapter=61, end_chapter=120)],

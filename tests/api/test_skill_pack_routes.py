@@ -15,6 +15,10 @@ client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def allow_test_source_paths(monkeypatch, tmp_path: Path):
+    from apps.api.routes import stories
+    from apps.api.storage import SQLiteStoryStore
+
+    monkeypatch.setattr(stories, "store", SQLiteStoryStore(str(tmp_path / "stories.db")))
     # Skill-pack imports use the same filesystem allowlist as book
     # imports; keep temp fixtures in scope without changing production
     # defaults.
@@ -22,6 +26,60 @@ def allow_test_source_paths(monkeypatch, tmp_path: Path):
         "NOVEL_AUTOGROWTH_ALLOWED_FS_ROOTS",
         os.pathsep.join((str(tmp_path), str(Path.cwd()))),
     )
+
+
+def test_new_book_defaults_project_overrides_and_global_uninstall(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_SKILL_PACKS_DIR", str(tmp_path / "registry"))
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_FILE_PROJECTS_DIR", str(tmp_path / "books"))
+    source = Path("data/skill-packs/commercial-shuangwen").resolve()
+    assert client.post("/skill-packs/import", json={"source_path": str(source)}).is_success
+    module = "commercial-shuangwen::writer-execution"
+    defaults = {"enabled_skill_module_ids": [module]}
+    empty = {"enabled_skill_module_ids": []}
+    create = {"mode": "blank", "title": "渡口", "novel_type_id": "urban"}
+    old = client.post("/file-projects", json=create).json()["project_id"]
+    assert client.put("/skill-pack-defaults", json=defaults).json() == defaults
+    assert client.put("/skill-pack-defaults", json={"enabled_skill_module_ids": ["missing::writer"]}).status_code == 422
+    book = client.post("/file-projects", json=create).json()
+    url = "/file-projects/" + book["project_id"]
+    assert book["enabled_skill_module_ids"] == [module]
+    assert client.get("/file-projects/" + old).json()["enabled_skill_module_ids"] == []
+    sql = client.post("/projects", json={"project_id": "scoped-sql", "title": "另一部"}).json()
+    assert sql["enabled_skill_module_ids"] == [module]
+    assert client.post("/projects", json={"project_id": "sql-empty", "title": "空", **empty}).json()["enabled_skill_ids"] == []
+    assert client.put("/skill-pack-defaults", json=empty).json() == empty
+    assert client.get(url).json()["enabled_skill_module_ids"] == [module]
+    local = [{"id": "notice", "title": "渡口船报", "purpose": "writer", "instructions": "船报先写潮位。", "enabled": True}]
+    assert client.put(url, json={"enabled_skill_ids": [], **empty, "project_skills": local}).json()["project_skills"] == local
+    assert client.get("/projects/scoped-sql").json()["enabled_skill_module_ids"] == [module]
+    assert client.put("/skill-pack-defaults", json=defaults).is_success
+    deleted = client.delete("/skill-packs/commercial-shuangwen/modules/writer-execution").json()
+    assert deleted["affected_project_ids"] == ["scoped-sql"]
+    assert client.get("/projects/scoped-sql").json()["enabled_skill_ids"] == []
+    assert client.get("/skill-pack-defaults").json() == empty
+    assert client.get(url).json()["project_skills"] == local
+    assert client.get("/file-projects/" + old).json()["project_skills"] == []
+
+
+def test_reimport_updates_shared_content_and_keeps_only_installed_defaults(tmp_path, monkeypatch):
+    registry = tmp_path / "shared"
+    source = tmp_path / "ferry"
+    module = source / "skills" / "notice"
+    module.mkdir(parents=True)
+    (source / "SKILL.md").write_text("# 船报", encoding="utf-8")
+    (module / "SKILL.md").write_text("先写水位。", encoding="utf-8")
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_SKILL_PACKS_DIR", str(registry))
+    assert client.post("/skill-packs/import", json={"source_path": str(source)}).is_success
+    initial = {"enabled_skill_module_ids": ["ferry::notice", "ferry::root"]}
+    assert client.put("/skill-pack-defaults", json=initial).json() == initial
+    (module / "SKILL.md").write_text("正文先写潮汐。", encoding="utf-8")
+    update = client.post("/skill-packs/import", json={"source_path": str(source)})
+    assert update.json()["modules"][0]["content"] == "正文先写潮汐。"
+    assert client.post("/skill-packs/import", json={"source_path": str(registry / "ferry")}).is_success
+    assert client.get("/skill-pack-defaults").json() == initial
+    (module / "SKILL.md").unlink()
+    assert client.post("/skill-packs/import", json={"source_path": str(source)}).json()["modules"] == []
+    assert client.get("/skill-pack-defaults").json() == {"enabled_skill_module_ids": ["ferry::root"]}
 
 
 def test_skill_pack_import_and_list(tmp_path: Path, monkeypatch) -> None:

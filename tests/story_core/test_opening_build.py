@@ -33,9 +33,12 @@ def opening_payloads():
         "current_identity": card["identity_profile"]["current_identity"],
         "origin": card["identity_profile"]["origin"],
         "immediate_goal": card["story_drive"]["immediate_goal"],
+        "motivation": card["story_drive"]["motivation"],
         "failure_stakes": card["story_drive"]["failure_stakes"],
+        "relationship_notes": card["relationship_notes"],
     } for card in cards]
     overall = plan["outline"]["overall"]
+    overall["planned_arc_count"] = len(plan["outline"]["arcs"])
     payloads = {task: values[0] for task, values in _generic_payloads().items()}
     payloads.update({
         "story_core": {"story_core": {"title": "合成开局", "logline": overall["story"],
@@ -54,11 +57,21 @@ def opening_payloads():
     return payloads
 
 
-def opening_store(tmp_path):
+def opening_store(tmp_path, *, chapter_count=1):
     store = _store(tmp_path, plugin_id="generic_webnovel")
-    runtime.activate(store, None)
     project = NovelProject.model_validate(store.project())
-    graph = opening_graph(project)
+    graph = opening_graph(project, chapter_count=chapter_count)
+    if chapter_count == 1:
+        runtime.activate(store, None)
+    else:
+        # A legacy book keeps the original three-chapter definition and input.
+        store.update_project({"pipeline_stage": "world_ready"})
+        store.build_graph_store().initialize(graph.definition)
+        store.snapshot_store.replace_json_transaction({store.webnovel_dir / runtime.SETTINGS: {
+            "schema_version": "opening-build/v1", "chapter_count": chapter_count,
+            "source_revision": runtime.source_revision(store), "topology": runtime.topology(graph),
+            "author_input": {**runtime.author_input(store), "chapter_count": chapter_count},
+        }})
     service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
     return store, graph, service
 
@@ -77,6 +90,31 @@ def complete_opening(store, graph, service):
         assert result.artifact is not None, (task_id, result.validation.to_dict())
 
 
+def test_opening_rejects_inconsistent_planning_at_the_owning_task(tmp_path):
+    store, graph, service = opening_store(tmp_path)
+    complete_opening(store, graph, service)
+    payloads = opening_payloads()
+    payloads["character_seeds"]["character_seeds"][0].update(
+        motivation="待查", immediate_goal="待查", relationship_notes=[],
+    )
+    payloads["detailed_characters"]["characters"][0]["identity_profile"]["origin"] = ""
+    payloads["book_outline"]["overall"].update(core_ending_chapter=1, extension_ceiling_chapter=1, planned_length=1)
+    payloads["volume_plan"]["arcs"][0]["stage_antagonist"] += "（看守祖祠）"
+    payloads["chapter_outline_1"]["chapter"]["cast"].append("匿名送信人")
+
+    expected = {
+        "character_seeds": {"opening.seed_goals", "opening.seed_relationship"},
+        "detailed_characters": {"opening.character_card"},
+        "book_outline": {"opening.book_extent"},
+        "volume_plan": {"opening.volume_antagonist"},
+        "chapter_outline_1": {"opening.chapter_cast"},
+    }
+    for task, codes in expected.items():
+        result = service.validate(task, payloads[task], requested_writes=graph.spec(task).task.owns)
+        assert not result.passed
+        assert {issue.code for issue in result.diagnostics} == codes
+
+
 def test_complete_opening_canonical_handoff_and_atomic_publication(tmp_path):
     store, graph, service = opening_store(tmp_path)
     complete_opening(store, graph, service)
@@ -84,7 +122,7 @@ def test_complete_opening_canonical_handoff_and_atomic_publication(tmp_path):
     assert not (store.webnovel_dir / "outline.json").exists()
     runtime.publish(store, graph, service, old_revision)
     outline = json.loads((store.webnovel_dir / "outline.json").read_text(encoding="utf-8"))
-    assert [item["chapter_number"] for item in outline["chapters"]] == [1, 2, 3]
+    assert [item["chapter_number"] for item in outline["chapters"]] == [1]
     handoff = store.build_artifact("outline_execution_contract")["payload"]["outline_execution_contract"]
     first_chapter = outline["chapters"][0]
     assert handoff[0]["planned_hook"] == (
@@ -106,7 +144,7 @@ def test_story_edit_stales_world_and_entire_opening_chain(tmp_path):
     service.edit_artifact("story_core", changed, expected_revision=1, requested_writes=graph.spec("story_core").task.owns)
     assert service.inspect_artifact("story_core").source == "human"
     assert service.inspect_artifact("story_core", 1) == previous
-    for task_id in ("character_seeds", "world_input", "world_core_rules", "detailed_characters", "chapter_outline_3", "outline_execution_contract"):
+    for task_id in ("character_seeds", "world_input", "world_core_rules", "detailed_characters", "chapter_outline_1", "outline_execution_contract"):
         assert service.inspect_task(task_id).status == "stale"
 
 
@@ -148,6 +186,37 @@ def test_opening_prompt_preserves_schema_and_fingerprint_matches_model_input(tmp
     other = deepcopy(contract)
     other["reads"][0]["value"]["seed_outline"] += "changed"
     assert input_fingerprint(contract) != input_fingerprint(other)
+
+    project = NovelProject.model_validate({
+        **store.project(), "publication_platform_id": "jjwxc", "reader_channel_id": "female",
+    })
+    platform_contract = build_input_contract(project, graph, service, "story_core")
+    assert "publication_platform" not in contract
+    assert platform_contract["read_paths"] == contract["read_paths"]
+    assert platform_contract["output_schema"] == contract["output_schema"]
+    assert input_fingerprint(platform_contract) != input_fingerprint(contract)
+    assert "谁知道什么、谁有顾虑、谁先改了决定" in build_task_prompt(graph, "story_core", platform_contract)
+    publication = platform_contract["publication_platform"]
+    assert publication["reader_channel"] == "女频"
+    opening_chapters = publication["opening_chapters"].splitlines()
+    assert len(opening_chapters) == 3
+    chapter = build_input_contract(project, graph, service, "chapter_outline_1")["publication_platform"]
+    assert "opening_chapters" not in chapter
+    assert opening_chapters[0] == "第1章：" + chapter["chapter_focus"]
+
+
+def test_project_planning_skills_are_scoped_in_opening_task_prompts(tmp_path):
+    store, graph, service = opening_store(tmp_path)
+    private = [
+        {"id": "arc", "title": "本书卷法", "purpose": "outline", "instructions": "每卷用潮汐划分三段。"},
+        {"id": "scene", "title": "本书细纲", "purpose": "chapter_plan", "instructions": "细纲先交代这班船的目的地。"},
+        {"id": "voice", "title": "本书声音", "purpose": "writer", "instructions": "报时写成两声钟响。"},
+    ]
+    project = NovelProject.model_validate({**store.project(), "project_skills": private})
+    for task, wanted in (("book_outline", "arc"), ("volume_plan", "arc"), ("chapter_outline_1", "scene"), ("story_core", None)):
+        prompt = build_task_prompt(graph, task, build_input_contract(project, graph, service, task))
+        for skill in private:
+            assert (skill["instructions"] in prompt) == (skill["id"] == wanted)
 
 
 def test_source_edit_blocks_publication_and_explicit_sync_versions_root(tmp_path):

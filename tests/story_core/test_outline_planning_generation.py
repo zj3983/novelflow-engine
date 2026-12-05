@@ -518,6 +518,7 @@ def test_generate_next_volume_uses_complete_committed_context() -> None:
     assert isinstance(result, ArcOutline)
     assert result.start_chapter == 51
     assert captured["overall"] == brief.overall_context
+    assert any("改变人物去向的几件事" in rule for rule in captured["validation_rules"])
     assert captured["existing_volumes"] == brief.existing_outline["arcs"]
     assert captured["committed_facts"] == brief.committed_facts
     assert captured["world_facts"] == brief.world_facts
@@ -1563,6 +1564,7 @@ def test_generate_chapter_batch_uses_complete_volume_context_and_exact_numbers()
     assert captured["stage"] == "planner"
     assert captured["request"].operation == "outline_planning_chapter_batch"
     context = json.loads(captured["request"].messages[1]["content"])
+    assert any("action 用两三句写谁遇到了什么" in rule for rule in context["validation_rules"])
     assert context["volume"]["goal"] == "Finish the repair hearing."
     assert context["volume"]["story_nodes"] == volume["story_nodes"]
     assert context["current_batch_story_nodes"] == volume["story_nodes"][1:2]
@@ -1926,6 +1928,7 @@ def test_outline_skill_context_uses_canonical_genre_and_bounded_budget(monkeypat
         {
             "skill_ids": ["commercial-shuangwen"],
             "enabled_module_ids": ["commercial-shuangwen::plot-engine"],
+            "project_skills": [],
             "purpose": "outline",
             "include_examples": True,
             "genre_id": "xuanhuan",
@@ -1936,6 +1939,7 @@ def test_outline_skill_context_uses_canonical_genre_and_bounded_budget(monkeypat
         {
             "skill_ids": ["commercial-shuangwen"],
             "enabled_module_ids": ["commercial-shuangwen::plot-engine"],
+            "project_skills": [],
             "purpose": "chapter_plan",
             "include_examples": True,
             "genre_id": "xuanhuan",

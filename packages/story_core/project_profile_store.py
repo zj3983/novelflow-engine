@@ -207,6 +207,7 @@ class ProjectProfileStoreMixin:
             "relationship_graph",
             "enabled_skill_ids",
             "enabled_skill_module_ids",
+            "project_skills",
             "status",
             "pipeline_stage",
             "project_lifecycle",

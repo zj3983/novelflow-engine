@@ -138,11 +138,15 @@ def _legacy_world_fact_records(values: Any, static_values: set[str]) -> list[dic
         match = _CHAPTER_FACT_PREFIX.match(raw)
         chapter = int(match.group(1)) if match else 0
         text = _clean_fact_text(match.group(2) if match else raw)
-        if _STATIC_FACT_PREFIX.match(raw) or _is_static_duplicate(text, static_values):
+        if is_static_world_rule(raw) or _is_static_duplicate(text, static_values):
             continue
         if _is_continuity_fact(text):
             records.append(_record(text, chapter, chapter))
     return records
+
+
+def is_static_world_rule(value: Any) -> bool:
+    return isinstance(value, str) and bool(_STATIC_FACT_PREFIX.match(value.strip()))
 
 
 def _chapter_fact_records(values: Any) -> list[dict[str, Any]]:

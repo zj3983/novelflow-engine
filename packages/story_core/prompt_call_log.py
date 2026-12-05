@@ -223,6 +223,8 @@ class PromptCallLog:
         resolved_model: str = "",
         genre_stage: str = "",
         max_output_tokens: int | None = None,
+        chapter_brief_id: str = "",
+        purpose: str = "",
     ) -> str:
         call_id = f"pc-{uuid4().hex}"
         payload: dict[str, Any] = {
@@ -231,6 +233,8 @@ class PromptCallLog:
             "project_id": self.project_id,
             "chapter_number": int(chapter_number),
             "stage": str(stage),
+            "chapter_brief_id": chapter_brief_id,
+            "purpose": purpose,
             "agent": str(agent),
             "attempt": self._attempt(chapter_number=int(chapter_number), stage=str(stage)),
             "status": "started",
@@ -368,6 +372,8 @@ class PromptCallLog:
                         "project_id",
                         "chapter_number",
                         "stage",
+                        "chapter_brief_id",
+                        "purpose",
                         "agent",
                         "attempt",
                         "status",

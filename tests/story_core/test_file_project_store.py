@@ -4,6 +4,7 @@ import importlib.util
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -4582,6 +4583,9 @@ class _RecordingVolumeDetailGenerator:
                 "previous_batches": previous_batches,
                 "adjacent_chapters": adjacent_chapters or [],
                 "committed_context": committed_context or {},
+                "recent_chapter_summaries": brief.recent_chapter_summaries,
+                "existing_character_names": brief.existing_character_names,
+                "guidance": guidance,
             }
         )
         if self.fail_batch_start == chapter_numbers[0] and not self.failed:
@@ -4658,6 +4662,171 @@ def test_generate_volume_detail_builds_and_persists_volume_characters_first(
         "Zhao Ming",
         "Lin Xiu",
     ]
+
+
+def test_chapter_window_fills_only_sparse_gaps_and_preserves_authored_outlines(tmp_path) -> None:
+    store = _prepare_volume_detail_project(tmp_path)
+    state = store.state()
+    state.update(current_chapter=49, chapter_summaries=[{"chapter_number": 49, "summary": "The witness left."}])
+    store._write_json(store.webnovel_dir / "state.json", state)
+    store._write_json(store.story_system_dir / "chapters" / "0049.json", {
+        "chapter_number": 49, "body": "The clerk hid the key beneath a broken tile.",
+    })
+    outline = store.project_outline()
+    outline["chapters"] = [
+        {"chapter_number": 49, "action": "Lin Xiu finds the missing seal."},
+        {"chapter_number": 50, "title": "雨夜的证词", "goal": "待补充"},
+        {"chapter_number": 51, "scene_chain": [{"action": "A clerk identifies the debtor."}]},
+    ]
+    store.update_project_outline(outline)
+    legacy_path = store.webnovel_dir / "outline.json"
+    before = legacy_path.read_bytes()
+    rolling = RollingOutlineStore(store.root)
+    rolling.apply_rolling_batch(
+        chapters=[store._generated_detail_to_rolling_chapter(_volume_detail_generated_chapter(53))],
+        expected_chapter_numbers=[53], volume_range=(1, 60),
+    )
+    edited = rolling.update_chapter(chapter_number=53, payload={"chapter_goal": "Author's revised clue."})
+    generator = _RecordingVolumeDetailGenerator()
+
+    assert store.volume_workflow_status(50)["window_missing_chapters"] == [50, 52]
+    result = store.generate_chapter_window(generator, guidance="Keep the hearing in town.")
+
+    assert result["schema_version"] == "chapter-window-generation/v1"
+    assert result["window_range"] == [50, 53]
+    assert result["generated_chapter_numbers"] == [50, 52]
+    assert result["completed_chapters"] == result["total_chapters"] == 4
+    assert result["workflow"]["window_missing_chapters"] == []
+    assert result["workflow"]["status"] == "detail_partial"
+    assert result["workflow"]["next_action"] == "generate_prose"
+    assert generator.calls == [(50, 52)]
+    assert generator.contexts[0]["guidance"] == "Keep the hearing in town."
+    assert generator.contexts[0]["recent_chapter_summaries"] == state["chapter_summaries"]
+    assert generator.contexts[0]["committed_context"]["previous_tail"] == "The clerk hid the key beneath a broken tile."
+    assert [row["chapter_number"] for row in generator.contexts[0]["adjacent_chapters"]] == [49, 51, 53]
+    assert legacy_path.read_bytes() == before
+    assert rolling.read_chapter(50)["title"] == "雨夜的证词"
+    assert rolling.read_chapter(51) is None
+    assert rolling.read_chapter(53) == edited
+    assert rolling.read_chapter(54) is None
+    assert store.generate_chapter_window(generator)["generated_chapter_numbers"] == []
+    assert generator.calls == [(50, 52)]
+    assert store.state()["current_chapter"] == 49
+
+
+def test_chapter_window_failure_records_missing_numbers_and_retries_at_volume_end(tmp_path) -> None:
+    store = _prepare_volume_detail_project(tmp_path)
+    state = store.state()
+    state["current_chapter"] = 58
+    store._write_json(store.webnovel_dir / "state.json", state)
+    rolling = RollingOutlineStore(store.root)
+    store._write_json(rolling._rolling_path(), {"chapters": [
+        {"chapter_number": 59, "title": "悬在门上的锁", "chapter_goal": "TBD", "source": "manual"},
+        {"chapter_number": 60, "chapter_goal": "A clerk returns the missing register."},
+    ]})
+    generator = _RecordingVolumeDetailGenerator(fail_batch_start=59)
+    with pytest.raises(ValueError, match="chapter_outline_required:59"):
+        store.require_volume_detail_for_prose(59)
+    with pytest.raises(ValueError, match="temporary model failure"):
+        store.generate_chapter_window(generator)
+    assert rolling.read_chapter(59)["chapter_goal"] == "TBD"
+    assert store.require_volume_detail_for_prose(60)["next_action"] == "generate_prose"
+    failed_log = store._read_rolling_fill_log()
+    assert failed_log["last_status"] == "failed"
+    assert failed_log["last_chapter_numbers"] == [59]
+    assert "temporary model failure" in failed_log["last_error"]
+
+    result = store.generate_chapter_window(generator)
+    assert result["window_range"] == [59, 60]
+    assert result["generated_chapter_numbers"] == [59]
+    assert result["completed_chapters"] == result["total_chapters"] == 2
+    assert generator.calls == [(59,), (59,)]
+    assert rolling.read_chapter(59)["title"] == "悬在门上的锁"
+    assert rolling.read_chapter(59)["source"] == "manual"
+    assert rolling.read_chapter(61) is None
+    assert store._read_rolling_fill_log()["last_status"] == "filled"
+
+
+@pytest.mark.parametrize("confirm_first", [False, True])
+def test_chapter_window_keeps_ready_chapter_accessible_while_model_runs(tmp_path, confirm_first) -> None:
+    store = _prepare_volume_detail_project(tmp_path)
+    outline = store.project_outline()
+    outline["chapters"] = [{"chapter_number": 1, "action": "Lin Xiu breaks the seal."}]
+    store.update_project_outline(outline)
+    other = FileProjectStore(store.root)
+    started = threading.Event()
+    resume = threading.Event()
+
+    class SlowGenerator(_RecordingVolumeDetailGenerator):
+        def generate_chapter_batch(self, *args, **kwargs):
+            if not self.calls:
+                started.set()
+                assert resume.wait(6)
+            return super().generate_chapter_batch(*args, **kwargs)
+
+    generator = SlowGenerator()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        filling = pool.submit(store.generate_chapter_window, generator)
+        try:
+            assert started.wait(3)
+            ready = pool.submit(other.require_volume_detail_for_prose, 1).result(timeout=3)
+            assert ready["next_action"] == "generate_prose"
+            outline["chapters"].append({"chapter_number": 2, "action": "The clerk burns the forged seal."})
+            pool.submit(other.update_project_outline, outline).result(timeout=3)
+            if confirm_first:
+                state = other.persisted_state()
+                state["current_chapter"] = 1
+                other._write_json_atomic(other.webnovel_dir / "state.json", state)
+        finally:
+            resume.set()
+        result = filling.result(timeout=5)
+
+    expected = [3, 4, 5] if confirm_first else [3, 4]
+    assert generator.calls == [(2, 3, 4), tuple(expected)]
+    assert result["generated_chapter_numbers"] == expected
+    assert result["target_chapter"] == (2 if confirm_first else 1)
+    assert RollingOutlineStore(store.root).read_chapter(2) is None
+    assert other.project_outline()["chapters"][1]["action"] == "The clerk burns the forged seal."
+
+
+@pytest.mark.parametrize("cast_source", ["canonical_card", "outline_cast", "confirmed_chapter", "manuscript"])
+def test_chapter_window_uses_existing_story_for_books_without_character_cards(tmp_path, cast_source) -> None:
+    store = _prepare_volume_detail_project(tmp_path)
+    project = store.project()
+    project["character_profiles"] = []
+    store._write_json(store.webnovel_dir / "project.json", project)
+    state = store.state()
+    state.update(current_chapter=1, characters=[], chapter_summaries=[
+        {"chapter_number": 1, "summary": "Lin Xiu retrieved the letter."},
+    ])
+    store._write_json(store.webnovel_dir / "state.json", state)
+    outline = store.project_outline()
+    outline["chapters"] = [{"chapter_number": 2, "action": "Lin Xiu opens the letter."}]
+    if cast_source == "canonical_card":
+        store._write_json(store.story_system_dir / "characters" / "lin.json", {"name": "Lin Xiu", "role": "protagonist"})
+    elif cast_source == "outline_cast":
+        outline["chapters"][0]["cast"] = ["Lin Xiu"]
+    elif cast_source == "confirmed_chapter":
+        store._write_json(store.story_system_dir / "chapters" / "0001.json", {
+            "chapter_number": 1, "character_moves": [{"name": "Lin Xiu", "kind": "character"}],
+        })
+    store.update_project_outline(outline)
+    generator = _RecordingVolumeDetailGenerator(fail_batch_start=3)
+
+    with pytest.raises(ValueError, match="temporary model failure"):
+        store.generate_chapter_window(generator)
+    assert store.require_volume_detail_for_prose(2)["next_action"] == "generate_prose"
+    assert store._read_rolling_fill_log()["last_chapter_numbers"] == [3, 4, 5]
+
+    result = store.generate_chapter_window(generator)
+    assert result["generated_chapter_numbers"] == [3, 4, 5]
+    context = generator.contexts[-1]
+    if cast_source == "manuscript":
+        assert context["committed_context"]["cast_from_chapter_context"] is True
+        assert context["recent_chapter_summaries"] == state["chapter_summaries"]
+    else:
+        assert context["existing_character_names"] == ["Lin Xiu"]
+    assert store.project()["character_profiles"] == []
 
 
 def test_generate_volume_detail_rejects_cast_without_character_card(tmp_path) -> None:
@@ -5085,7 +5254,8 @@ def test_volume_workflow_status_reports_missing_plan_partial_and_ready(tmp_path)
     store.design_next_volume(_NextVolumeGenerator())
     planned = store.volume_workflow_status(51)
     assert planned["status"] == "volume_plan_ready"
-    assert planned["next_action"] == "generate_volume_detail"
+    assert planned["next_action"] == "generate_chapter_window"
+    assert planned["window_missing_chapters"] == [51, 52, 53, 54]
 
     outline = store.project_outline()
     outline.pop("source", None)
@@ -5094,7 +5264,11 @@ def test_volume_workflow_status_reports_missing_plan_partial_and_ready(tmp_path)
     store.update_project_outline(outline)
     partial = store.volume_workflow_status(51)
     assert partial["status"] == "detail_partial"
-    assert partial["next_action"] == "generate_volume_detail"
+    assert partial["next_action"] == "generate_prose"
+    assert partial["window_missing_chapters"] == [52, 53, 54]
+    assert store.require_volume_detail_for_prose(51) == partial
+    with pytest.raises(ValueError, match="^chapter_outline_required:52$"):
+        store.require_volume_detail_for_prose(52)
 
     outline["chapters"] = [
         {**template, "chapter_number": number}
@@ -5111,8 +5285,8 @@ def test_volume_workflow_status_reports_missing_plan_partial_and_ready(tmp_path)
     ("status", "volume_id", "expected"),
     [
         ("volume_missing", None, "next_volume_required:51"),
-        ("volume_plan_ready", "volume-2", "volume_detail_required:volume-2"),
-        ("detail_partial", "volume-2", "volume_detail_incomplete:volume-2"),
+        ("volume_plan_ready", "volume-2", "chapter_outline_required:51"),
+        ("detail_partial", "volume-2", "chapter_outline_required:51"),
     ],
 )
 def test_generate_next_chapter_uses_precise_volume_workflow_gate(
@@ -5258,11 +5432,14 @@ def test_completed_ending_supports_save_and_revision_but_blocks_a_new_volume(tmp
     assert workflow["status"] == "ending_reached"
     assert workflow["next_action"] == "review_ending"
     assert workflow["volume_range"] == [1, 50]
+    assert workflow["window_missing_chapters"] == []
     assert store.volume_workflow_status(50)["status"] == "volume_plan_ready"
     with pytest.raises(ValueError, match="^ending_chapter_reached$"):
         store.require_volume_detail_for_prose(51)
     with pytest.raises(ValueError, match="^ending_chapter_reached$"):
         store.design_next_volume(generator)
+    with pytest.raises(ValueError, match="^ending_chapter_reached$"):
+        store.generate_chapter_window(generator)
     assert generator.calls == []
     assert (store.webnovel_dir / "outline.json").read_bytes() == before
 

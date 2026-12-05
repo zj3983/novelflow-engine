@@ -15,6 +15,7 @@ class FakeProjectStore:
     def __init__(self, *, current_chapter: int = 10) -> None:
         self.current_chapter = current_chapter
         self.workflow_status = "detail_complete"
+        self.next_action = "generate_prose"
         self.generated: list[dict[str, object]] = []
         self.confirmed: list[dict[str, object]] = []
         self.fail_generation_at: int | None = None
@@ -33,6 +34,7 @@ class FakeProjectStore:
             raise OSError("outline_read_failed")
         return {
             "status": self.workflow_status,
+            "next_action": self.next_action,
             "target_chapter": target_chapter,
             "volume_id": "volume-1",
             "volume_range": [1, 60],
@@ -154,13 +156,17 @@ def test_progress_update_does_not_overwrite_existing_stop_request(tmp_path: Path
 def test_runner_generates_candidates_then_uses_ordinary_confirmation(tmp_path: Path) -> None:
     jobs, job = _create_job(tmp_path)
     project = FakeProjectStore()
+    project.workflow_status = "detail_partial"
+    filled_after = []
 
     result = ContinuousGenerationRunner().run(
-        str(job["job_id"]), project_store=project, job_store=jobs
+        str(job["job_id"]), project_store=project, job_store=jobs,
+        after_confirmation=lambda store: filled_after.append(store.current_chapter),
     )
 
     assert result["status"] == "completed"
     assert result["completed_chapters"] == [11, 12]
+    assert filled_after == [11, 12]
     assert project.generated == [
         {"chapter": 11, "persist": False},
         {"chapter": 12, "persist": False},
@@ -190,8 +196,8 @@ def test_runner_stops_after_current_chapter_when_user_requests_stop(tmp_path: Pa
     ("workflow_status", "stop_reason"),
     [
         ("volume_missing", "next_volume_required"),
-        ("volume_plan_ready", "volume_detail_required"),
-        ("detail_partial", "volume_detail_required"),
+        ("volume_plan_ready", "chapter_outline_required:11"),
+        ("detail_partial", "chapter_outline_required:11"),
         ("ending_reached", "ending_chapter_reached"),
     ],
 )
@@ -201,6 +207,7 @@ def test_runner_stops_at_volume_boundaries(
     jobs, job = _create_job(tmp_path)
     project = FakeProjectStore()
     project.workflow_status = workflow_status
+    project.next_action = "generate_chapter_window"
 
     result = ContinuousGenerationRunner().run(
         str(job["job_id"]), project_store=project, job_store=jobs

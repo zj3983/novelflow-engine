@@ -324,7 +324,10 @@ def build_world_build_graph(
                 output_fields=("economy_rules",),
                 domain_paths=("world_blueprint.economy_rules",),
                 output_schema={"economy_rules": "string[]"},
-                instructions="只解释资源从哪里来、如何交换、谁分配以及可追踪的代价，不设计地点、势力或剧情。",
+                instructions=(
+                    "列出至少一条具体的资源或生活制度规则，说明资源来源、谁能使用和实际代价。"
+                    "现实题材可写时间、人力、公共服务或档案调阅等约束。此处只写规则。"
+                ),
                 max_tokens=1800,
             ),
             _task(

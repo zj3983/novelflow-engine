@@ -24,6 +24,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..outline_rolling import rolling_chapter_to_outline_entry
+from ..volume_outline import usable_chapter_outlines
+from .legacy_adapter import legacy_outline_view
 from .project_reader import ProjectContextReader
 
 
@@ -180,12 +182,15 @@ class DirectorContext(BaseModel):
     nearby_outline: list[dict[str, Any]] = Field(default_factory=list)
     previous_chapter_summary: str = ""
     previous_chapter_tail: str = ""
+    chapter_brief: str = ""
+    chapter_brief_id: str = ""
     continuity_ledger: list[dict[str, Any]] = Field(default_factory=list)
     foreshadowing: list[dict[str, Any]] = Field(default_factory=list)
     character_cards: list[dict[str, Any]] = Field(default_factory=list)
     character_intents: list[dict[str, Any]] = Field(default_factory=list)
     inventory: list[dict[str, Any]] = Field(default_factory=list)
     active_entity_names: list[str] = Field(default_factory=list)
+    item_features: dict[str, list[str]] = Field(default_factory=dict)
     rewrite_guidance: str = ""
 
 
@@ -195,6 +200,7 @@ def build_director_context(
     chapter_number: int,
     reader: ProjectContextReader | None = None,
     nearby_window: int = 2,
+    native_chapters: list[dict[str, Any]] | None = None,
 ) -> DirectorContext:
     """Build the director's structural view for ``chapter_number``.
 
@@ -219,13 +225,12 @@ def build_director_context(
     volume = reader.try_read_json("volume.json", kind="volume") or {}
 
     volume_range = volume.get("chapter_range") if isinstance(volume, dict) else None
-    outline_by_number: dict[int, dict[str, Any]] = {}
-    for entry in outline.get("chapters") or []:
-        if not isinstance(entry, dict):
-            continue
-        number = entry.get("number")
-        if isinstance(number, int):
-            outline_by_number[number] = entry
+    if native_chapters is None:
+        native_chapters = (legacy_outline_view(system_root) or {}).get("chapters", [])
+    outline_by_number = {
+        number: {**row, "number": number}
+        for number, row in usable_chapter_outlines(outline, {"chapters": native_chapters}).items()
+    }
     for payload in rolling_outline.get("chapters") or []:
         adapted = rolling_chapter_to_outline_entry(
             payload, base_entry=outline_by_number.get(payload.get("chapter_number"))

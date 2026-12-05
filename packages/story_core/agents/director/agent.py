@@ -32,7 +32,6 @@ from ...persistence.director_store import DirectorStore
 from .prompt import (
     build_outline_execution_contract,
     build_director_prompt,
-    build_outline_execution_contract,
     outline_chapter_number,
     parse_director_response,
     planned_chapter_title,
@@ -177,6 +176,7 @@ class DirectorAgent:
             stage="director",
             metadata={
                 "chapter_number": context.chapter_number,
+                "chapter_brief_id": context.chapter_brief_id,
                 "agent": "director",
                 "schema_version": "director-artifact/v1",
             },
@@ -209,6 +209,12 @@ class DirectorAgent:
         artifact_updates: dict[str, Any] = {
             "outline_contract": outline_contract,
         }
+        if context.item_features:
+            features = {name for names in context.item_features.values() for name in names}
+            artifact_updates["entity_requirements"] = [
+                req for req in artifact.entity_requirements
+                if req.kind not in ("item", "equipment") or req.name not in features
+            ]
         if planned_title:
             artifact_updates["chapter_title"] = planned_title
         if outline_contract is not None and outline_contract.planned_hook:

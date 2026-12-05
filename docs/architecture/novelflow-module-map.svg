@@ -1,0 +1,215 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="1280" viewBox="0 0 1240 1280" role="img" aria-labelledby="map-title map-desc" lang="zh-CN">
+  <title id="map-title">NovelFlow 项目架构与模块图</title>
+  <desc id="map-desc">从上往下读。作者工作台与 MCP 插件、命令行通过 HTTP 访问 FastAPI。左侧是新建作品使用的文件项目，右侧是 SQLite 故事项目。两侧都调用章节引擎，再分别通过模块化 Agent 和常规流水线生成章节。文件项目支持候选稿确认与直接保存。底部列出两种存储的内容。</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #192e40; }
+      .title { font-size: 43px; font-weight: 700; }
+      .section { font-size: 24px; font-weight: 700; }
+      .subhead { font-size: 18px; font-weight: 700; }
+      .body { font-size: 17px; fill: #354c5b; }
+      .small { font-size: 15px; fill: #425968; }
+      .code, .route { font-family: Consolas, "SFMono-Regular", "DejaVu Sans Mono", "Microsoft YaHei", monospace; }
+      .code { font-size: 15px; fill: #4c6070; }
+      .route { font-size: 15px; }
+      .green { fill: #09654e; }
+      .violet { fill: #59428b; }
+      .white { fill: #ffffff; }
+      .light { fill: #d5e3ed; }
+      .box { fill: #ffffff; stroke: #c4d0d7; stroke-width: 1.4; }
+      .filebox { fill: #eef8f3; stroke: #9fcbbb; stroke-width: 1.4; }
+      .dbbox { fill: #f5f2fa; stroke: #c5b8dd; stroke-width: 1.4; }
+      .step { fill: #ffffff; stroke: #c0d9ce; stroke-width: 1.2; }
+      .rule { fill: none; stroke: #d1dce1; stroke-width: 1; }
+      .filerule { fill: none; stroke: #bfd8cb; stroke-width: 1; }
+      .dbrule { fill: none; stroke: #d7cee6; stroke-width: 1; }
+      .wire, .filewire, .dbwire { fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+      .wire { stroke: #486474; marker-end: url(#arrow); }
+      .filewire { stroke: #187658; marker-end: url(#file-arrow); }
+      .dbwire { stroke: #72599d; marker-end: url(#db-arrow); }
+    </style>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#486474"/>
+    </marker>
+    <marker id="file-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#187658"/>
+    </marker>
+    <marker id="db-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#72599d"/>
+    </marker>
+  </defs>
+
+  <rect width="1240" height="1280" fill="#f7f9fa"/>
+  <text x="44" y="64" class="title">NovelFlow 项目架构</text>
+  <text x="1196" y="60" class="code" text-anchor="end">2026-12-02</text>
+  <text x="46" y="96" class="body">工作台新建的作品保存在小说目录里。作品库同时汇总文件项目和 SQLite 项目。</text>
+
+  <g id="clients">
+    <title>浏览器通过 apps/web/lib/ 访问 API。plugins/novel-autogrowth/ 中的 MCP 服务复用 scripts/novel_agent.py 的 HTTP 客户端。</title>
+    <rect x="44" y="121" width="736" height="93" rx="11" class="box"/>
+    <text x="66" y="157" class="section">作者工作台</text>
+    <text x="216" y="157" class="code">Next.js · React</text>
+    <text x="758" y="157" class="code" text-anchor="end">apps/web/</text>
+    <text x="66" y="188" class="body">作品库、开书与大纲、人物与世界、章节写作与审稿、拆书、封面与简介</text>
+
+    <rect x="806" y="121" width="390" height="93" rx="11" class="box"/>
+    <text x="828" y="157" class="section">MCP 插件与命令行</text>
+    <text x="1174" y="157" class="code" text-anchor="end">novel_agent.py</text>
+    <text x="828" y="188" class="body">取写作资料、查故事状态、审稿与改稿</text>
+
+    <path d="M412 215 V246" class="wire"/>
+    <text x="427" y="237" class="route">HTTP</text>
+    <path d="M1001 215 V246" class="wire"/>
+    <text x="1016" y="237" class="route">HTTP</text>
+  </g>
+
+  <g id="api">
+    <rect x="44" y="250" width="1152" height="84" rx="11" fill="#253e52"/>
+    <text x="66" y="284" class="section white">FastAPI 接口与后台任务</text>
+    <text x="537" y="283" class="code light" text-anchor="end">apps/api/main.py</text>
+    <text x="66" y="311" class="body light">开书规划、单章生成、连续生成、任务进度查询</text>
+    <path d="M562 264 V320" stroke="#5e7382"/>
+    <text x="586" y="281" class="subhead white">公共接口</text>
+    <text x="586" y="309" class="body light">原稿导入与续写、小说类型、全局技能库、模型配置、提示词审计</text>
+
+    <path d="M412 335 V368" class="filewire"/>
+    <text x="427" y="358" class="route green">/file-projects · /file-stories</text>
+    <path d="M1001 335 V368" class="dbwire"/>
+    <text x="1016" y="358" class="route violet">/projects · /stories</text>
+  </g>
+
+  <g id="projects">
+    <title>文件项目中的 build_graph/ 管理开书与世界构建任务的依赖与产物，outline_planning.py 参与规划大纲。数据库故事由 apps/api/routes/stories.py 与 apps/api/storage.py 管理。</title>
+    <rect x="44" y="372" width="736" height="150" rx="11" class="filebox"/>
+    <text x="66" y="406" class="section green">文件项目</text>
+    <text x="194" y="405" class="code green">FileProjectStore</text>
+    <path d="M66 420 H758 M316 434 V506 M531 434 V506" class="filerule"/>
+    <text x="66" y="451" class="subhead">开书与世界构建</text>
+    <text x="66" y="478" class="body">构建任务图、世界规则</text>
+    <text x="66" y="503" class="code">opening_build/ · world_build/</text>
+    <text x="335" y="451" class="subhead">人物与关系</text>
+    <text x="335" y="478" class="body">角色卡、人物关系、伏笔</text>
+    <text x="335" y="503" class="code">character_profiles.py</text>
+    <text x="552" y="451" class="subhead">大纲规划</text>
+    <text x="552" y="478" class="body">全书大纲、分卷、滚动细纲</text>
+    <text x="552" y="503" class="code">outline_planning.py</text>
+
+    <rect x="806" y="372" width="390" height="150" rx="11" class="dbbox"/>
+    <text x="828" y="406" class="section violet">数据库项目</text>
+    <text x="1174" y="405" class="code violet" text-anchor="end">SQLiteStoryStore</text>
+    <path d="M828 420 H1174" class="dbrule"/>
+    <text x="828" y="451" class="subhead">作品与故事管理</text>
+    <text x="828" y="478" class="body">世界设定、章节历史、故事分支与回滚</text>
+    <text x="828" y="503" class="code">apps/api/routes/stories.py</text>
+
+    <path d="M412 523 V552" class="filewire"/>
+    <text x="427" y="545" class="small green">请求生成章节</text>
+    <path d="M1001 523 V552" class="dbwire"/>
+    <text x="1016" y="545" class="small violet">请求生成章节</text>
+  </g>
+
+  <g id="story-core">
+    <rect x="44" y="556" width="1152" height="154" rx="11" class="box"/>
+    <text x="66" y="592" class="section">章节引擎</text>
+    <text x="199" y="592" class="code" style="font-size:20px">StoryEngine → StoryOrchestrator</text>
+    <text x="1174" y="591" class="code" text-anchor="end">packages/story_core/</text>
+    <path d="M66 606 H1174 M432 621 V695 M801 621 V695" class="rule"/>
+    <text x="66" y="636" class="subhead">章节上下文与故事事实</text>
+    <text x="66" y="663" class="body">从细纲、角色和已知事实组织本章资料</text>
+    <text x="66" y="690" class="code">context/ · canon/ · continuity/</text>
+    <text x="455" y="636" class="subhead">题材与写作技能</text>
+    <text x="455" y="663" class="body">共享模块与本书专属技法，按阶段取用</text>
+    <text x="455" y="690" class="code">genre_stages/ · skill_packs.py</text>
+    <text x="825" y="636" class="subhead">模型网关</text>
+    <text x="825" y="663" class="body">按阶段选择模型，调用 API 或本地 CLI</text>
+    <text x="825" y="690" class="code">model_gateway/</text>
+
+    <path d="M412 711 V743" class="filewire"/>
+    <text x="427" y="734" class="small green">文件项目</text>
+    <path d="M1001 711 V743" class="dbwire"/>
+    <text x="1016" y="734" class="small violet">数据库项目</text>
+  </g>
+
+  <g id="generation">
+    <rect x="44" y="747" width="736" height="157" rx="11" class="filebox"/>
+    <text x="66" y="783" class="section green">模块化章节生成</text>
+    <text x="758" y="782" class="code green" text-anchor="end">agents/pipeline.py</text>
+    <rect x="61" y="802" width="154" height="85" rx="7" class="step"/>
+    <rect x="243" y="802" width="151" height="85" rx="7" class="step"/>
+    <rect x="422" y="802" width="151" height="85" rx="7" class="step"/>
+    <rect x="601" y="802" width="161" height="85" rx="7" class="step"/>
+    <path d="M218 845 H237 M397 845 H416 M576 845 H595" fill="none" stroke="#187658" stroke-width="2"/>
+    <path d="m231 840 6 5 -6 5 m179 -10 6 5 -6 5 m179 -10 6 5 -6 5" fill="none" stroke="#187658" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <g text-anchor="middle">
+      <text x="138" y="829" class="subhead">章节准备</text>
+      <text x="138" y="853" class="small">细纲中的必写情节</text>
+      <text x="138" y="875" class="small">出场角色的意图</text>
+      <text x="318" y="829" class="subhead">导演编排</text>
+      <text x="318" y="853" class="small">安排场景顺序</text>
+      <text x="318" y="875" class="small">确定人物行动</text>
+      <text x="497" y="829" class="subhead">正文写作</text>
+      <text x="497" y="853" class="small">先核对设定与实体</text>
+      <text x="497" y="875" class="small">再生成正文</text>
+      <text x="681" y="829" class="subhead">审查与提取</text>
+      <text x="681" y="853" class="small">检查前后一致性</text>
+      <text x="681" y="875" class="small">提取本章事实变化</text>
+    </g>
+
+    <rect x="806" y="747" width="390" height="157" rx="11" class="dbbox"/>
+    <text x="828" y="783" class="section violet">常规章节生成</text>
+    <text x="1174" y="782" class="code violet" text-anchor="end">ChapterPipeline</text>
+    <path d="M828 798 H1174" class="dbrule"/>
+    <text x="828" y="828" class="body">上下文 → 规划 → 写作 → 质量检查</text>
+    <text x="828" y="855" class="body">按需进行世界推演或修订正文</text>
+    <text x="828" y="882" class="code">pipeline/chapter_pipeline.py</text>
+  </g>
+
+  <g id="submission">
+    <path d="M412 905 V920 H266 V936" class="filewire"/>
+    <path d="M412 920 H647 V936" class="filewire"/>
+    <circle cx="412" cy="920" r="3.3" fill="#187658"/>
+    <path d="M1001 905 V936" class="dbwire"/>
+
+    <rect x="44" y="940" width="445" height="85" rx="10" class="filebox"/>
+    <text x="66" y="974" class="subhead green">候选稿确认</text>
+    <text x="467" y="974" class="small green" text-anchor="end">可改稿、复核或丢弃</text>
+    <text x="66" y="1003" class="body">开书由作者确认，常规项目连写时可自动确认。</text>
+    <rect x="514" y="940" width="266" height="85" rx="10" class="filebox"/>
+    <text x="536" y="974" class="subhead green">直接保存</text>
+    <text x="536" y="1003" class="body">普通生成通过校验后可写入</text>
+    <rect x="806" y="940" width="390" height="85" rx="10" class="dbbox"/>
+    <text x="828" y="974" class="subhead violet">更新故事记录</text>
+    <text x="828" y="1003" class="body">追加章节，并保存新的故事状态</text>
+
+    <path d="M266 1026 V1043 H647 V1026" fill="none" stroke="#187658" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="412" cy="1043" r="3.3" fill="#187658"/>
+    <path d="M412 1043 V1060" class="filewire"/>
+    <path d="M1001 1026 V1060" class="dbwire"/>
+  </g>
+
+  <g id="storage">
+    <rect x="44" y="1064" width="736" height="158" rx="11" class="filebox"/>
+    <text x="66" y="1099" class="section green">小说项目目录</text>
+    <text x="758" y="1098" class="code green" text-anchor="end">persistence/</text>
+    <path d="M66 1112 H758" class="filerule"/>
+    <text x="66" y="1140" class="code">chapters/*.md</text>
+    <text x="268" y="1140" class="body">正式章节正文</text>
+    <text x="66" y="1170" class="code">.story-system/</text>
+    <text x="268" y="1170" class="body">候选稿、审稿、事实登记、快照与生成记录</text>
+    <text x="66" y="1200" class="code">.webnovel/</text>
+    <text x="268" y="1200" class="body">项目信息、大纲与当前故事状态</text>
+
+    <rect x="806" y="1064" width="390" height="158" rx="11" class="dbbox"/>
+    <text x="828" y="1099" class="section violet">SQLite 数据库</text>
+    <text x="1174" y="1098" class="code violet" text-anchor="end">apps/api/storage.py</text>
+    <path d="M828 1112 H1174" class="dbrule"/>
+    <text x="828" y="1140" class="body">作品、故事状态与分支关系</text>
+    <text x="828" y="1170" class="body">按章节保存正文和生成结果</text>
+    <text x="828" y="1200" class="code">novel_projects · stories · chapter_bundles</text>
+  </g>
+
+  <path d="M44 1242 H1196" class="rule"/>
+  <text x="44" y="1265" class="small">源码工作区</text>
+  <text x="142" y="1265" class="code">xiaoshuofish-flow-test</text>
+  <text x="1196" y="1265" class="code" text-anchor="end">codex/local-test-baseline-canon-audit</text>
+</svg>

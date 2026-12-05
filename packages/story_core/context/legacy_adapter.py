@@ -107,6 +107,12 @@ def legacy_outline_view(system_root: Path) -> dict[str, Any] | None:
         goal = str(entry.get("goal") or "").strip()
         obstacle = str(entry.get("obstacle") or "").strip()
         action = str(entry.get("action") or "").strip()
+        if not action:
+            action = "；".join(
+                str(scene.get(field) or "").strip()
+                for scene in entry.get("scene_chain") or [] if isinstance(scene, dict)
+                for field in ("goal", "obstacle", "action", "change", "next") if scene.get(field)
+            ) or "；".join(entry.get("must_include") or [])
         # ``summary`` is what the director context keys on. The
         # legacy project does not carry an explicit summary, so
         # compose one from the available fields.
@@ -149,6 +155,7 @@ def legacy_outline_view(system_root: Path) -> dict[str, Any] | None:
                     for name in (entry.get("cast") or [])
                     if str(name).strip()
                 ],
+                **{key: entry[key] for key in ("items", "props", "foreshadowing", "must_include") if entry.get(key)},
             }
         )
     return {
@@ -216,6 +223,7 @@ def legacy_volume_view(
                 "id": str(arc.get("id") or ""),
                 "title": str(arc.get("title") or ""),
                 "chapter_range": [start, end],
+                **({"goal": arc["goal"]} if arc.get("goal") else {}),
             }
     return None
 
@@ -289,16 +297,14 @@ def legacy_previous_chapter(
         if entry.get("chapter_number") == chapter_number - 1:
             target = entry
             break
-    if target is None and summaries:
-        # Fall back to the most recent summary.
-        target = summaries[-1]
     if not isinstance(target, dict):
         return None
     return {
         "chapter_number": target.get("chapter_number"),
         "chapter_title": target.get("chapter_title"),
         "summary": str(target.get("summary") or ""),
-        "tail": str(target.get("next_focus") or target.get("summary") or ""),
+        "tail": "",
+        "next_focus": str(target.get("next_focus") or ""),
         "facts": list(target.get("facts") or []),
         "continuity_ledger": [],
     }
