@@ -143,25 +143,39 @@ def read_codex_cli_version(command: str = "codex") -> str:
     return version.splitlines()[0].strip()
 
 
-def read_codex_cli_models() -> list[str]:
+def _read_codex_cli_model_catalog() -> list[dict[str, Any]]:
     codex_home = Path(os.getenv("CODEX_HOME") or (Path.home() / ".codex"))
     cache_path = codex_home / "models_cache.json"
-    if not cache_path.is_file():
-        return []
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return []
+    rows = payload.get("models") if isinstance(payload, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
+
+def read_codex_cli_models() -> list[str]:
     models: list[str] = []
-    for item in payload.get("models", []):
-        slug = str(item.get("slug", "")).strip() if isinstance(item, dict) else ""
+    for item in _read_codex_cli_model_catalog():
+        slug = str(item.get("slug", "")).strip()
         match = re.match(r"^gpt-(\d+)\.(\d+)(?:-|$)", slug)
         if not match or (int(match.group(1)), int(match.group(2))) < (5, 5):
             continue
         if slug not in models:
             models.append(slug)
     return models
+
+
+def read_codex_cli_context_window(model: str) -> int | None:
+    for entry in _read_codex_cli_model_catalog():
+        if entry.get("slug") != model:
+            continue
+        window = entry.get("context_window")
+        percent = entry.get("effective_context_window_percent", 100)
+        if type(window) is int and window > 0 and type(percent) is int and 0 < percent <= 100:
+            return window * percent // 100 or None
+        break
+    return None
 
 
 def read_latest_codex_cli_version() -> str:

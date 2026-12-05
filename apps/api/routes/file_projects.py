@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -14,7 +15,7 @@ from threading import RLock, Lock
 from typing import Annotated, Any, Callable, Literal, Mapping
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Path as ApiPath, Request, Response, status
+from fastapi import APIRouter, HTTPException, Path as ApiPath, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from packages.story_core.book_dissection import diagnose_project_chapter, dissect_reference_text
@@ -23,7 +24,7 @@ from packages.story_core.generation_progress import generation_progress
 from packages.story_core.file_project_store import FileProjectStore
 from packages.story_core.cover_image_provider import CoverImageError, OpenAICoverImageProvider
 from packages.story_core.cover_renderer import CoverRenderError, normalize_cover_title, render_cover
-from packages.story_core.skill_packs import resolve_enabled_skill_ids, resolve_enabled_skill_module_ids
+from packages.story_core.skill_packs import ProjectSkill, resolve_enabled_skill_ids, resolve_enabled_skill_module_ids
 from packages.story_core.models import (
     AgentRuntimeState,
     AgentSettings,
@@ -49,6 +50,7 @@ from packages.story_core.publishing_assets import (
     SynopsisGenerator,
     build_publishing_context,
 )
+from packages.story_core.publication_platforms import PUBLICATION_PLATFORMS, READER_CHANNEL_NAMES
 from packages.story_core.runtime_config import (
     ImageRuntimeConfigurationError,
     resolve_image_runtime,
@@ -88,6 +90,7 @@ FILE_ID_PREFIX = "file:"
 FILE_GENERATION_JOB_STALE_SECONDS = 15 * 60
 FILE_GENERATION_JOB_STEP_LIMIT = 200
 _file_generation_executor = ThreadPoolExecutor(max_workers=1)
+_chapter_window_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chapter-window")
 _file_generation_jobs: dict[str, dict[str, object]] = {}
 _active_file_generation_jobs: dict[str, str] = {}
 _file_generation_jobs_lock = Lock()
@@ -159,6 +162,7 @@ class FileProjectUpdateRequest(BaseModel):
     relationship_graph: list[dict[str, Any]] | None = None
     enabled_skill_ids: list[str] | None = None
     enabled_skill_module_ids: list[str] | None = None
+    project_skills: list[ProjectSkill] | None = None
     status: str | None = None
     pipeline_stage: str | None = None
 
@@ -1274,6 +1278,23 @@ def _continuous_job_store(store: FileProjectStore) -> ContinuousGenerationJobSto
     return ContinuousGenerationJobStore(store.root)
 
 
+def _fill_upcoming_chapters(store: FileProjectStore) -> None:
+    try:
+        target = int(store.persisted_state().get("current_chapter") or 0) + 1
+        if store.volume_workflow_status(target)["window_missing_chapters"]:
+            store.generate_chapter_window(outline_planning_generator)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not fill upcoming chapter outlines for %s", store.root)
+
+
+def _queue_chapter_window(store: FileProjectStore, *, wait_for_current: bool = False) -> None:
+    future = _chapter_window_executor.submit(_fill_upcoming_chapters, store)
+    if wait_for_current:
+        target = int(store.persisted_state().get("current_chapter") or 0) + 1
+        if store.volume_workflow_status(target)["next_action"] == "generate_chapter_window":
+            future.result()
+
+
 def _run_continuous_generation_job(job_id: str, project_id: str) -> None:
     store = _store_for(project_id)
     story_id = _story_id_for(store)
@@ -1293,6 +1314,7 @@ def _run_continuous_generation_job(job_id: str, project_id: str) -> None:
             job_id,
             project_store=store,
             job_store=_continuous_job_store(store),
+            after_confirmation=lambda project: _queue_chapter_window(project, wait_for_current=True),
         )
     finally:
         with _file_generation_jobs_lock:
@@ -1600,6 +1622,8 @@ def _run_file_generation_job(
             chapter_number=chapter_number if isinstance(chapter_number, int) else None,
             error="",
         )
+        if isinstance(generated, dict) and generated.get("schema_version") == "file-project-generate-next/v1" and generated.get("persisted"):
+            _queue_chapter_window(store)
         with _file_generation_jobs_lock:
             job = _file_generation_jobs.get(job_id)
             if job is not None:
@@ -1673,6 +1697,9 @@ def _project_payload(store: FileProjectStore) -> dict[str, Any]:
     enabled_skill_module_ids = resolve_enabled_skill_module_ids(project, state)
     current_chapter = int(state.get("current_chapter") or 0)
     title = _display_title(project, state, {}, store.root.name)
+    platform = PUBLICATION_PLATFORMS.get(project.get("publication_platform_id"))
+    reader_channel_id = project.get("reader_channel_id")
+    reader_channel_name = READER_CHANNEL_NAMES.get(reader_channel_id)
     continuation = project.get("continuation") if isinstance(project.get("continuation"), dict) else {}
     raw_continuation_start = continuation.get("start_after_chapter")
     public_continuation = (
@@ -1685,6 +1712,10 @@ def _project_payload(store: FileProjectStore) -> dict[str, Any]:
     return {
         "project_id": _public_project_id(store),
         "title": title,
+        "publication_platform_id": platform.id if platform else None,
+        "publication_platform": platform.option() if platform else None,
+        "reader_channel": {"id": reader_channel_id, "name": reader_channel_name} if reader_channel_name else None,
+        "target_chapter_words": project.get("target_chapter_words"),
         "source_path": str(store.root),
         "seed_outline": str(project.get("seed_outline") or state.get("outline") or ""),
         "world_summary": str(project.get("world_summary") or state.get("outline") or ""),
@@ -1694,6 +1725,7 @@ def _project_payload(store: FileProjectStore) -> dict[str, Any]:
         "character_profiles": project.get("character_profiles") or [],
         "relationship_graph": project.get("relationship_graph") or [],
         "enabled_skill_ids": resolve_enabled_skill_ids(project, state),
+        "project_skills": project.get("project_skills", []),
         "enabled_skill_module_ids": (
             list(enabled_skill_module_ids)
             if enabled_skill_module_ids is not None
@@ -1976,32 +2008,10 @@ def start_file_generation_job(
     requires_new_chapter_outline = (
         operation not in {"polish", "expand", "review_repair", "context_review"} and not targets_existing_chapter
     )
-    if target_chapter is None and requires_new_chapter_outline:
-        next_chapter = current_chapter + 1
-        # Outline first: a missing chapter outline is the cheapest,
-        # most actionable gate.  Only after the outline is present
-        # do we require the volume-level design.
-        outline_status = store.rolling_fill_status(next_chapter)
-        if outline_status.get("status") not in {"present", "legacy"}:
-            _raise_file_project_error(
-                ValueError(f"chapter_outline_required:{next_chapter}")
-            )
+    if requires_new_chapter_outline and (target_chapter is None or target_chapter > 0):
+        next_chapter = target_chapter or current_chapter + 1
         try:
             store.require_volume_detail_for_prose(next_chapter)
-        except ValueError as exc:
-            _raise_file_project_error(exc)
-    elif (
-        requires_new_chapter_outline
-        and isinstance(target_chapter, int)
-        and target_chapter > 0
-    ):
-        outline_status = store.rolling_fill_status(target_chapter)
-        if outline_status.get("status") not in {"present", "legacy"}:
-            _raise_file_project_error(
-                ValueError(f"chapter_outline_required:{target_chapter}")
-            )
-        try:
-            store.require_volume_detail_for_prose(target_chapter)
         except ValueError as exc:
             _raise_file_project_error(exc)
     variant = payload.variant if payload else None
@@ -2485,6 +2495,17 @@ def enqueue_continuation_bootstrap(
 
 
 def init_file_project_routes() -> APIRouter:
+    def schedule_upcoming_chapters(project_id: str, store: FileProjectStore) -> None:
+        from packages.story_core.opening_build import runtime
+        try:
+            if runtime.enabled(store):
+                start_opening_chapter_window(project_id)
+            else:
+                _queue_chapter_window(store)
+        except Exception:
+            # This follow-up runs after the chapter confirmation has committed.
+            logging.getLogger(__name__).exception("Could not schedule chapter outlines for %s", project_id)
+
     register_file_project_outline_routes(
         router,
         store_for=_store_for,
@@ -2497,6 +2518,7 @@ def init_file_project_routes() -> APIRouter:
         assert_mutation_allowed=_assert_candidate_mutation_allowed,
         project_payload=_project_payload,
         story_payload=_story_payload,
+        chapter_confirmed=schedule_upcoming_chapters,
     )
 
     @router.post("/book-dissection/reference")
@@ -2511,6 +2533,10 @@ def init_file_project_routes() -> APIRouter:
         lifecycle: Literal["active", "archived", "trashed"] = "active",
     ) -> list[dict[str, Any]]:
         return [_summary_payload(store) for store in _stores(lifecycle=lifecycle)]
+
+    @router.get("/publication-platforms")
+    def list_publication_platforms() -> list[dict[str, Any]]:
+        return [platform.option() for platform in PUBLICATION_PLATFORMS.values()]
 
     @router.post("/file-projects", status_code=201)
     def create_new_file_project(payload: FileProjectCreateSpec) -> dict[str, Any]:
@@ -2538,9 +2564,10 @@ def init_file_project_routes() -> APIRouter:
         ):
             raise HTTPException(status_code=409, detail="publishing_asset_stale_synopsis")
         try:
+            context = _publishing_context_for(store)
             generated = FanqieSynopsis.model_validate(
                 synopsis_generator.generate(
-                    _publishing_context_for(store),
+                    context,
                     resolve_stage_runtime("planner"),
                     guidance=payload.guidance,
                 )
@@ -2548,7 +2575,7 @@ def init_file_project_routes() -> APIRouter:
             saved = store.save_synopsis(
                 {
                     **generated.model_dump(mode="json"),
-                    "format": "fanqie",
+                    "format": context.publication_platform_id or "fanqie",
                     "updated_at": _now_iso(),
                 },
                 expected_synopsis=synopsis_snapshot,
@@ -2581,7 +2608,7 @@ def init_file_project_routes() -> APIRouter:
             synopsis_payload = {
                 "tags": payload.tags,
                 "body": payload.body,
-                "format": "fanqie",
+                "format": store.project().get("publication_platform_id") or "fanqie",
                 "updated_at": _now_iso(),
             }
             if payload.expected_version is not None:
@@ -3035,7 +3062,7 @@ def init_file_project_routes() -> APIRouter:
             pending = config.get("pending_extension") or {}
             future_tasks = {
                 f"chapter_outline_{number}"
-                for number in range(pending.get("start_chapter", 1), pending.get("end_chapter", 0) + 1)
+                for number in range(max(pending.get("start_chapter", 1), pending.get("published_through", 0) + 1), pending.get("end_chapter", 0) + 1)
             }
             if task_id not in future_tasks:
                 raise HTTPException(status_code=403, detail="opening_consumed_planning_locked")
@@ -3054,6 +3081,12 @@ def init_file_project_routes() -> APIRouter:
         if project.get("pipeline_stage") == "environment_ready":
             # Demote first so a crash can only leave a conservatively unready project.
             store.update_project({"pipeline_stage": "world_ready"})
+
+    def _publish_manual_chapter(store, service, task_id):
+        if task_id.startswith("chapter_outline_"):
+            from packages.story_core.opening_build.runtime import publish_ready_chapter
+            with project_update_lock(store.root):
+                publish_ready_chapter(store, service.inspect_graph())
 
     def _workbench_before_commit(store, service, run, base_task_state, expected_project_revision):
         # Called only under commit_run's project lock, before artifact persistence.
@@ -3226,7 +3259,7 @@ def init_file_project_routes() -> APIRouter:
                 "required_capability_unsupported": "所选模型明确不支持此任务的必需输出能力；正式结果保持不变。",
                 "context_limit_unknown_or_optional_context_not_declared": "上下文限额未知，且请求没有可安全裁减的 optional 输入；正式结果保持不变。",
                 "required_context_over_limit": "必要上下文超过模型限额；必要事实和执行契约未被裁减。",
-                "input_over_limit": "必要输入超过模型输入限额；必要事实和执行契约未被裁减。",
+                "required_input_over_limit": "必要输入超过模型输入限额；必要事实和执行契约未被裁减。",
                 "max_output_limit_exceeded": "任务要求的输出预算超过模型输出限额；正式结果保持不变。",
             }
             return BuildDiagnostic(
@@ -3246,7 +3279,7 @@ def init_file_project_routes() -> APIRouter:
     def get_file_project_build_graph(project_id: str) -> dict[str, Any]:
         """Return a read-only projection of the persisted production Build Graph."""
 
-        from packages.story_core.opening_build.runtime import graph_for, enabled, settings
+        from packages.story_core.opening_build.runtime import graph_for, enabled, settings, next_chapter_window
 
         store = _store_for(project_id)
         project = store.project()
@@ -3306,27 +3339,22 @@ def init_file_project_routes() -> APIRouter:
 
         opening_config = settings(store) if enabled(store) else {}
         confirmed_through = int(store.state().get("current_chapter") or 0) if opening_config.get("execution") else 0
-        published_outline = store.snapshot_store.read_json(store.webnovel_dir / "outline.json", {}) if opening_config else {}
         materialization_status = _workbench_materialization_status(build_store, state, store)
-        next_volume_available = bool(
-            opening_config.get("execution") and not opening_config.get("pending_extension")
-            and materialization_status == "in_use"
-            and confirmed_through == opening_config.get("chapter_count")
-            and any(arc.get("start_chapter") == confirmed_through + 1 for arc in published_outline.get("arcs", []))
-        )
+        window = next_chapter_window(store) if materialization_status == "in_use" else None
         return {
             "schema_version": "build-workbench/v1",
             "initialized": True,
-            "opening_graph": enabled(store),
-            "opening_chapter_count": settings(store).get("chapter_count", 3) if enabled(store) else None,
-            "opening_execution_started": bool(settings(store).get("execution")) if enabled(store) else False,
-            "opening_planning_pending": bool(settings(store).get("pending_extension")) if enabled(store) else False,
+            "opening_graph": bool(opening_config),
+            "opening_chapter_count": opening_config.get("chapter_count", 3) if opening_config else None,
+            "opening_execution_started": bool(opening_config.get("execution")),
+            "opening_planning_pending": bool(opening_config.get("pending_extension")),
             "opening_plan_versions": [
                 {key: version[key] for key in ("version", "start_chapter", "end_chapter", "graph_revision")}
                 for version in opening_config.get("plan_versions", [])
             ],
             "opening_confirmed_through": confirmed_through,
-            "opening_next_volume_available": next_volume_available,
+            "opening_next_volume_available": bool(window and window["next_volume"]),
+            "opening_next_chapter_window": window,
             "graph_id": state.graph_id,
             "graph_revision": state.graph_revision,
             "pipeline_stage": project.get("pipeline_stage"),
@@ -3367,28 +3395,60 @@ def init_file_project_routes() -> APIRouter:
 
     @router.post("/file-projects/{project_id}/build-graph/opening/volume-detail")
     def extend_file_project_opening_volume(project_id: str, request: BuildWorkbenchOpeningRequest):
-        from packages.story_core.opening_build.runtime import extend_first_volume
+        from packages.story_core.opening_build.runtime import extend_chapter_window
         with _world_build_jobs_lock:
             if _has_active_world_build_job(_strip_file_prefix(project_id)) or _has_active_build_orchestration_job(_strip_file_prefix(project_id)):
                 raise HTTPException(status_code=409, detail="build_run_in_progress")
             try:
-                extend_first_volume(_store_for(project_id), request.expected_graph_revision)
+                extend_chapter_window(_store_for(project_id), request.expected_graph_revision)
             except (ValueError, BuildGraphError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return get_file_project_build_graph(project_id)
 
     @router.post("/file-projects/{project_id}/build-graph/opening/next-volume")
     def extend_file_project_next_volume(project_id: str, request: BuildWorkbenchOpeningRequest):
-        from packages.story_core.opening_build.runtime import extend_next_volume
+        from packages.story_core.opening_build.runtime import extend_chapter_window
 
         with _world_build_jobs_lock:
             if _has_active_world_build_job(_strip_file_prefix(project_id)) or _has_active_build_orchestration_job(_strip_file_prefix(project_id)):
                 raise HTTPException(status_code=409, detail="build_run_in_progress")
             try:
-                extend_next_volume(_store_for(project_id), request.expected_graph_revision)
+                extend_chapter_window(_store_for(project_id), request.expected_graph_revision, next_volume_only=True)
             except (ValueError, BuildGraphError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
         return get_file_project_build_graph(project_id)
+
+    def start_opening_chapter_window(project_id: str, expected_graph_revision: int | None = None):
+        from packages.story_core.opening_build.runtime import extend_chapter_window, next_chapter_window, publish_ready_chapter, settings
+
+        store = _store_for(project_id)
+        with project_update_lock(store.root):
+            if (settings(store) or {}).get("pending_extension"):
+                state = store.build_graph_store().read_state()
+                if expected_graph_revision is not None and state.graph_revision != expected_graph_revision:
+                    raise HTTPException(status_code=409, detail="build_graph_changed")
+                publish_ready_chapter(store, state)
+        with _world_build_jobs_lock:
+            config = settings(store) or {}
+            if not config.get("pending_extension") and not next_chapter_window(store):
+                return None
+            if _has_active_build_orchestration_job(project_id):
+                active_id = _active_build_orchestration_jobs[_strip_file_prefix(project_id)]
+                return _build_orchestration_job_response(_build_orchestration_jobs[active_id])
+            if _has_active_world_build_job(project_id):
+                raise HTTPException(status_code=409, detail="world_build_in_progress")
+            revision = expected_graph_revision
+            if revision is None:
+                revision = store.build_graph_store().read_state().graph_revision
+            try:
+                extend_chapter_window(store, revision)
+            except (ValueError, BuildGraphError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return start_file_project_build_orchestration(project_id, BuildWorkbenchOrchestrationRequest(mode="continue"))
+
+    @router.post("/file-projects/{project_id}/build-graph/opening/chapter-window")
+    def prepare_file_project_opening_chapter_window(project_id: str, request: BuildWorkbenchOpeningRequest):
+        return start_opening_chapter_window(project_id, request.expected_graph_revision) or {"status": "current"}
 
     @router.get("/file-projects/{project_id}/build-graph/tasks/{task_id}")
     def get_file_project_build_graph_task(project_id: str, task_id: str) -> dict[str, Any]:
@@ -3488,6 +3548,7 @@ def init_file_project_routes() -> APIRouter:
                         expected_revision=request.expected_revision,
                         requested_writes=task.owns,
                     )
+                    _publish_manual_chapter(store, service, task_id)
                 except HTTPException:
                     raise
                 except BuildRevisionConflict as exc:
@@ -3634,9 +3695,21 @@ def init_file_project_routes() -> APIRouter:
                         store, project, graph, service, task_id,
                         require_existing=require_existing,
                     )
+                    fingerprint = input_fingerprint(rerun_contract)
+                    last_run = max(
+                        (item for item in state.runs.values() if item.task_id == task_id),
+                        key=lambda item: item.started_at, default=None,
+                    )
+                    if last_run and last_run.status == "failed" and last_run.input_fingerprint == fingerprint:
+                        feedback = [
+                            {"field": issue.path, "message": issue.message[:350]}
+                            for issue in last_run.diagnostics if not issue.code.startswith(("model.", "build."))
+                        ][:8]
+                        if feedback:
+                            prompt += "\n请修正上次校验发现的问题，再按完整契约返回 JSON。\n" + json.dumps(feedback, ensure_ascii=False)
                     run = service.start_run(
                         task_id,
-                        input_fingerprint=input_fingerprint(rerun_contract),
+                        input_fingerprint=fingerprint,
                         read_projection=run_read_projection(graph, task_id, rerun_contract),
                         allow_completed_with_artifact=require_existing,
                     )
@@ -3740,6 +3813,8 @@ def init_file_project_routes() -> APIRouter:
                 "passed": False,
                 "diagnostics": [item.to_dict() for item in result.validation.diagnostics],
             })
+        if not allow_orchestration:
+            _publish_manual_chapter(store, service, task_id)
         final_state = service.inspect_graph()
         return {
             "task_id": task_id,
@@ -3927,9 +4002,18 @@ def init_file_project_routes() -> APIRouter:
             mode = str(job["mode"])
             starting_revision = str(job["project_revision"])
             expected_graph_revision = int(job["graph_revision"])
+            confirmed_at_start = job.get("opening_confirmed_through")
         completed: list[str] = []
+        next_window_needed = False
         try:
             store = _store_for(project_id)
+            from packages.story_core.opening_build import runtime as opening
+
+            def advanced_confirmation(revision):
+                pending = (opening.settings(store) or {}).get("pending_extension") if confirmed_at_start is not None else None
+                return (pending and pending["confirmed_through"] > confirmed_at_start
+                        and pending["source_fingerprint"] == revision)
+
             _update_build_orchestration_job(job_id, status="running")
             while True:
                 next_task_id = None
@@ -3937,8 +4021,14 @@ def init_file_project_routes() -> APIRouter:
                     _store, project, graph, build_store, state, service = _build_workbench_context(project_id)
                     if state.graph_revision != expected_graph_revision:
                         raise HTTPException(status_code=409, detail="build_graph_changed")
-                    if _project_world_revision(store) != starting_revision:
-                        raise HTTPException(status_code=409, detail="project_world_changed")
+                    revision = _project_world_revision(store)
+                    if revision != starting_revision:
+                        if not advanced_confirmation(revision):
+                            raise HTTPException(status_code=409, detail="project_world_changed")
+                        confirmed_at_start = opening.settings(store)["pending_extension"]["confirmed_through"]
+                        starting_revision = revision
+                    if confirmed_at_start is not None:
+                        starting_revision = opening.publish_ready_chapter(store, state) or starting_revision
                     project_model = NovelProject.model_validate(project)
                     from packages.story_core.opening_build.runtime import enabled, settings
                     # Confirmed prose legitimately advances current_arc. During
@@ -3961,10 +4051,10 @@ def init_file_project_routes() -> APIRouter:
                         if graph_clean:
                             status = _workbench_materialization_status(build_store, state, store)
                             if status != "current" or project.get("pipeline_stage") != "environment_ready":
-                                from packages.story_core.opening_build.runtime import enabled, settings, publish, publish_next_volume
+                                from packages.story_core.opening_build.runtime import enabled, settings, publish, publish_chapter_window
                                 if enabled(store):
                                     if settings(store).get("pending_extension"):
-                                        publish_next_volume(store, graph, service, starting_revision)
+                                        publish_chapter_window(store, graph, service, starting_revision)
                                     else:
                                         publish(store, graph, service, starting_revision)
                                 else:
@@ -3998,16 +4088,27 @@ def init_file_project_routes() -> APIRouter:
                             materialized=materialized,
                             pipeline_stage=store.project().get("pipeline_stage"),
                         )
+                        if materialized and confirmed_at_start is not None:
+                            next_window_needed = opening.next_chapter_window(store) is not None
                         return
                     task_title = graph.spec(next_task_id).task.title
                     _update_build_orchestration_job(
                         job_id, current_task_id=next_task_id, current_task_title=task_title,
                         next_task_id=next_task_id, completed_task_ids=completed,
                     )
-                graph_mutations = _run_build_orchestration_task(
-                    job_id, project_id, next_task_id,
-                    expected_graph_revision, starting_revision,
-                )
+                try:
+                    graph_mutations = _run_build_orchestration_task(
+                        job_id, project_id, next_task_id, expected_graph_revision, starting_revision,
+                    )
+                except HTTPException as exc:
+                    with project_update_lock(store.root):
+                        revision = _project_world_revision(store)
+                        if exc.detail != "project_world_changed" or not advanced_confirmation(revision):
+                            raise
+                        expected_graph_revision = store.build_graph_store().read_state().graph_revision
+                    # A new confirmed chapter changes the model input. Retry the
+                    # uncommitted task against its facts through normal admission.
+                    continue
                 expected_graph_revision += graph_mutations
                 with project_update_lock(store.root):
                     current_graph = store.build_graph_store().read_state()
@@ -4042,6 +4143,8 @@ def init_file_project_routes() -> APIRouter:
                 normalized = _strip_file_prefix(project_id)
                 if _active_build_orchestration_jobs.get(normalized) == job_id:
                     _active_build_orchestration_jobs.pop(normalized, None)
+            if next_window_needed:
+                start_opening_chapter_window(project_id)
 
     @router.post("/file-projects/{project_id}/build-graph/orchestrations")
     def start_file_project_build_orchestration(
@@ -4089,6 +4192,9 @@ def init_file_project_routes() -> APIRouter:
                     raise HTTPException(status_code=409, detail={
                         "code": "project_source_changed", "paths": list(conflicts),
                     })
+                from packages.story_core.opening_build.runtime import narrow_legacy_window
+                if enabled(store) and narrow_legacy_window(store, NovelProject.model_validate(project), state):
+                    _store, project, graph, _build_store, state, service = _build_workbench_context(project_id)
                 now = _now_iso()
                 job_id = f"wbo-{uuid4().hex}"
                 job: dict[str, object] = {
@@ -4102,6 +4208,7 @@ def init_file_project_routes() -> APIRouter:
                     "pipeline_stage": project.get("pipeline_stage"),
                     "project_revision": _project_world_revision(store),
                     "graph_revision": state.graph_revision,
+                    "opening_confirmed_through": ((settings(store) or {}).get("pending_extension") or {}).get("confirmed_through") if enabled(store) else None,
                     "created_at": now, "updated_at": now,
                     "_project_root": str(store.root),
                 }
@@ -4330,6 +4437,7 @@ def init_file_project_routes() -> APIRouter:
                 "passed": False,
                 "diagnostics": [item.to_dict() for item in result.validation.diagnostics],
             })
+        _publish_manual_chapter(store, service, task_id)
         final_state = service.inspect_graph()
 
         return {
@@ -4539,7 +4647,7 @@ def init_file_project_routes() -> APIRouter:
     def update_file_project(project_id: str, payload: FileProjectUpdateRequest) -> dict[str, Any]:
         store = _store_for(project_id)
         try:
-            store.update_project(payload.model_dump(exclude_unset=True))
+            store.update_project(payload.model_dump(include=payload.model_fields_set))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return _project_payload(store)
@@ -4593,15 +4701,15 @@ def init_file_project_routes() -> APIRouter:
     def get_file_project_rolling_outline(project_id: str) -> dict[str, Any]:
         """Return the independent, upcoming chapter-outline window."""
 
+        from packages.story_core.outline_manual_edit import author_rolling_chapter
         from packages.story_core.outline_rolling_store import RollingOutlineStore
 
         store = _store_for(project_id)
-        from packages.story_core.outline_manual_edit import chapter_edit_version
         outline = RollingOutlineStore(store.root).read_rolling_outline() or {
             "schema_version": "rolling-outline/v1",
             "chapters": [],
         }
-        return {**outline, "chapters": [{**c, "edit_version": chapter_edit_version(c)} for c in outline["chapters"]]}
+        return {**outline, "chapters": [author_rolling_chapter(chapter) for chapter in outline["chapters"]]}
 
     @router.put("/file-projects/{project_id}/outline/rolling-chapter/{chapter_number}")
     def update_file_project_rolling_chapter(
@@ -4637,7 +4745,7 @@ def init_file_project_routes() -> APIRouter:
         except HTTPException:
             raise
         try:
-            from packages.story_core.outline_manual_edit import edit_scene_outline
+            from packages.story_core.outline_manual_edit import author_rolling_chapter, edit_scene_outline
             def assert_scene_edit_allowed():
                 _assert_file_project_lifecycle_mutation_allowed(store)
                 from apps.api.services.ending_planning import ending_planning_jobs
@@ -4651,8 +4759,18 @@ def init_file_project_routes() -> APIRouter:
         return {
             "schema_version": "file-project-rolling-chapter/v1",
             "project_id": project_id,
-            "chapter": updated,
+            "chapter": author_rolling_chapter(updated),
         }
+
+    @router.get("/file-projects/{project_id}/prose-search")
+    def search_file_project_prose(project_id: str, q: str = Query(min_length=1)) -> dict[str, Any]:
+        from packages.story_core.context.prose_search import search_confirmed_prose
+        store = _store_for(project_id)
+        matches = search_confirmed_prose(
+            store.chapter_store, q, through=max(store.chapter_numbers(), default=0),
+            stale=set(store.continuity_store.get_stale_chapters()), limit=None, literal=True,
+        )
+        return {"matches": matches}
 
     @router.get("/file-projects/{project_id}/prompt-preview")
     def get_file_project_prompt_preview(project_id: str, chapter_number: int | None = None) -> dict[str, Any]:
@@ -4744,6 +4862,8 @@ def init_file_project_routes() -> APIRouter:
             )
         except ValueError as exc:
             _raise_file_project_error(exc)
+        if generated.get("persisted"):
+            _queue_chapter_window(store)
         return {
             "schema_version": "file-project-generate-next-response/v1",
             "project": _project_payload(store),

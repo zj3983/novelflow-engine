@@ -398,6 +398,18 @@ export default function ProjectSettingsPage() {
               <strong>{source}</strong>
             </div>
             <div>
+              <span>目标发表平台</span>
+              <strong>{project?.publication_platform?.name || "暂未确定"}</strong>
+            </div>
+            <div>
+              <span>目标读者频道</span>
+              <strong>{project?.reader_channel?.name || "暂未确定"}</strong>
+            </div>
+            <div>
+              <span>单章目标字数</span>
+              <strong>{project?.target_chapter_words ? `${project.target_chapter_words} 字` : "使用默认篇幅"}</strong>
+            </div>
+            <div>
               <span>当前章节</span>
               <strong>第 {story?.current_chapter ?? 0} 章</strong>
             </div>

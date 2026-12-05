@@ -71,7 +71,8 @@ def test_story_orchestrator_public_entry_delegates_through_chapter_pipeline(monk
     bundle = SimpleNamespace(simulation_plan={"world_simulation_ran": False})
     monkeypatch.setattr(orchestrator, "_generate_next_chapter_bundle", lambda story: bundle)
 
-    result = orchestrator.generate_next_chapter("story")
+    story = StoryState(story_id="pipeline", outline="测试大纲", genre="都市", style="朴素")
+    result = orchestrator.generate_next_chapter(story)
 
     assert result is bundle
     assert result.pipeline_stages == ["context", "plan", "writing", "quality_gate", "candidate_output"]

@@ -43,12 +43,66 @@ def test_blank_file_project_creation_returns_201_and_is_readable(creation_api):
     project = response.json()
     assert project["project_id"].startswith("file:p-")
     assert project["storage_source"] == "file"
+    assert project["publication_platform"] is None
     assert project["next_path"] == f"/projects/{quote(project['project_id'], safe='')}/setup"
     assert Path(project["source_path"]).parent == export_root
     assert client.get(f"/file-projects/{project['project_id']}").json() == {
         key: value for key, value in project.items() if key != "next_path"
     }
     legacy_create.assert_not_called()
+
+
+@pytest.mark.parametrize(("mode", "platform_id", "platform_name", "channel_id", "channel_name"), [
+    ("inspiration", "jjwxc", "晋江文学城", "female", "女频"),
+    ("blank", "qidian", "起点中文网", "male", "男频"),
+])
+def test_creation_saves_platform_channel_and_chapter_length(creation_api, mode, platform_id, platform_name, channel_id, channel_name):
+    client, _, _ = creation_api
+    catalog = client.get("/publication-platforms").json()
+    assert {platform["id"] for platform in catalog} == {"fanqie", "qidian", "jjwxc", "qimao"}
+    assert len({platform["example"] for platform in catalog if platform["example"].strip()}) == 4
+    assert all(len(platform["opening_chapters"]) == 3 for platform in catalog)
+    assert all(platform["reader_focus"]["male"] != platform["reader_focus"]["female"] for platform in catalog)
+
+    created = client.post("/file-projects", json={
+        "mode": mode,
+        "title": "平台定位测试",
+        "novel_type_id": "urban",
+        "publication_platform_id": platform_id,
+        "reader_channel_id": channel_id,
+        "target_chapter_words": 2200,
+        "idea": "接线员收到明天的求救" if mode == "inspiration" else "",
+    })
+    assert created.status_code == 201, created.text
+    url = f"/file-projects/{created.json()['project_id']}"
+    project = client.get(url).json()
+    assert project["publication_platform"]["name"] == platform_name
+    assert project["publication_platform_id"] == platform_id
+    assert project["reader_channel"] == {"id": channel_id, "name": channel_name}
+    assert project["target_chapter_words"] == 2200
+    assert project["world_blueprint"]["genre_plugin_ids"] == ["urban"]
+    assert client.get(f"{url}/opening-directions").json()["brief"]["publication_platform_id"] == platform_id
+
+    webnovel_dir = Path(project["source_path"]) / ".webnovel"
+    for filename in ("project.json", "opening_brief.json"):
+        data = json.loads((webnovel_dir / filename).read_text(encoding="utf-8"))
+        assert data["publication_platform_id"] == platform_id
+        assert data["reader_channel_id"] == channel_id
+        assert data["target_chapter_words"] == 2200
+
+
+@pytest.mark.parametrize("field", ["publication_platform_id", "reader_channel_id"])
+def test_creation_rejects_unknown_publication_target(creation_api, field):
+    client, export_root, _ = creation_api
+    response = client.post("/file-projects", json={
+        "mode": "blank",
+        "title": "平台定位测试",
+        "novel_type_id": "urban",
+        field: "unknown",
+    })
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", field]
+    assert not export_root.exists() or not any(export_root.iterdir())
 
 
 def test_file_project_creation_accepts_narrative_enhancement_request(creation_api):
@@ -1411,7 +1465,7 @@ def test_generate_and_select_direction_only_updates_allowed_fields(creation_api,
 
     assert selected.status_code == 200
     assert selected.json()["selected_id"] == "direction-2"
-    assert selected.json()["next_path"].endswith("/outline")
+    assert selected.json()["next_path"].endswith("/build")
     persisted_project = json.loads(project_path.read_text(encoding="utf-8"))
     assert persisted_project == {
         **original_project,

@@ -64,61 +64,6 @@ class QualityStageResult:
     accepted_revision_actions: tuple[str, ...] = ()
 
 
-def _review_to_result(review: dict[str, Any]) -> ReviewResult:
-    """Adapt a legacy review dict into a ReviewResult for the bounded controller.
-
-    The legacy aggregate exposes ``has_hard_errors`` and the simplified
-    review's ``has_blocking_dialogue`` flag. We only treat the review as
-    blocking when at least one of those is True, matching the historical
-    `_should_run_full_revision` semantics so that soft advisory findings do
-    not trigger a model rewrite.
-    """
-    if not isinstance(review, dict):
-        return ReviewResult.from_findings([])
-    from packages.story_core.review.contracts import ReviewFinding
-    from packages.story_core.simplified_review import build_simplified_review
-
-    has_hard_errors = bool(review.get("has_hard_errors"))
-    if not has_hard_errors:
-        simplified = build_simplified_review({"writing_review": review})
-        if isinstance(simplified, dict):
-            has_hard_errors = bool(simplified.get("has_hard_errors")) or bool(simplified.get("has_blocking_dialogue"))
-    if not has_hard_errors:
-        return ReviewResult.from_findings([])
-
-    issues: list[str] = []
-    for index, issue in enumerate(review.get("issues") or []):
-        if isinstance(issue, str):
-            message = issue.strip()
-        elif isinstance(issue, dict):
-            message = str(issue.get("message") or issue.get("reason") or issue.get("issue") or "").strip()
-        else:
-            continue
-        if not message:
-            continue
-        issues.append(message)
-    findings = [
-        ReviewFinding(
-            code=f"legacy.{index}",
-            category="hard",
-            blocking=True,
-            message=message,
-            suggestion="",
-            source="legacy",
-        )
-        for index, message in enumerate(issues[:3])
-    ]
-    return ReviewResult.from_findings(findings)
-
-
-def _result_to_gate(result: ReviewResult) -> dict[str, Any]:
-    return {
-        "status": result.status,
-        "needs_revision": result.needs_revision,
-        "has_hard_errors": result.has_hard_errors,
-    }
-
-
 def _run_review_revision_stage(
     *,
     body: str,

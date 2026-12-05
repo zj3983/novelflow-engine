@@ -33,6 +33,7 @@ from packages.story_core.novel_type_catalog import (
 )
 from packages.story_core.project_outline import normalize_project_outline
 from packages.story_core.relationship_graph import relationship_edge_id
+from packages.story_core.skill_packs import new_book_skill_selection
 
 
 _WINDOWS_RESERVED_NAMES = {
@@ -898,6 +899,9 @@ def _write_continuation_project(
         settings,
         branch_excludes_source=bool(excluded),
     )
+    skill_ids, module_ids = new_book_skill_selection()
+    for payload in (project, state):
+        payload.update(enabled_skill_ids=skill_ids, enabled_skill_module_ids=module_ids)
     _write_json(root / ".webnovel/project.json", project)
     _write_json(root / ".webnovel/state.json", state)
     _write_json(

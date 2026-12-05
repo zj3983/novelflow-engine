@@ -46,6 +46,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import hashlib
+import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -56,9 +58,8 @@ from packages.story_core.agents.contracts import (
     WriterRequest,
     WriterResult,
 )
-from packages.story_core.character_agent import CharacterAgent
 from packages.story_core.agents.director.agent import DirectorAgent
-from packages.story_core.agents.director.prompt import build_outline_execution_contract
+from packages.story_core.agents.director.prompt import build_outline_execution_contract, outline_chapter_number
 from packages.story_core.agents.director.runtime import (
     DirectorRuntime,
     GatewayDirectorRuntime,
@@ -102,7 +103,6 @@ from packages.story_core.context.director_context import (
 )
 from packages.story_core.context.legacy_adapter import (
     legacy_active_characters,
-    legacy_enabled_skill_ids,
     legacy_outline_view,
     legacy_project_view,
     legacy_previous_chapter,
@@ -114,9 +114,8 @@ from packages.story_core.context.writer_context import (
     build_writer_context,
 )
 from packages.story_core.continuity.delta import ContinuityDelta
-from packages.story_core.models import StoryState
 from packages.story_core.model_gateway.preflight import ModelPreflightBlockedError
-from packages.story_core.skill_packs import resolve_enabled_skill_module_ids
+from packages.story_core.skill_packs import resolve_enabled_skill_ids, resolve_enabled_skill_module_ids
 from packages.story_core.models import CharacterState, StoryState
 
 
@@ -186,17 +185,17 @@ def _ensure_director_context(
     """Build a director context, falling back to the legacy adapter
     when the canonical ``.story-system/`` artifacts are missing.
     """
-    canonical: DirectorContext | None = None
-    try:
-        canonical = build_director_context(
-            project=project_root, chapter_number=chapter_number
-        )
-    except (FileNotFoundError, ValueError):
-        pass
     system_root = _system_root(project_root)
     legacy = _legacy_director_context(
         system_root=system_root, project_root=project_root, chapter_number=chapter_number
     )
+    canonical: DirectorContext | None = None
+    try:
+        canonical = build_director_context(
+            project=project_root, chapter_number=chapter_number, native_chapters=legacy.nearby_outline
+        )
+    except (FileNotFoundError, ValueError):
+        pass
     from packages.story_core.opening_build.execution import bind_director_planning
     if canonical is None:
         return bind_director_planning(project_root, legacy)
@@ -226,6 +225,128 @@ def _ensure_director_context(
         }
     )
     return bind_director_planning(project_root, combined)
+
+
+def prepare_chapter_inputs(
+    project_root: Path, chapter_number: int, registry: Any, *, story: StoryState | None = None,
+    context: DirectorContext | None = None, rewrite_guidance: str = "", reference_text: str = "",
+) -> tuple[DirectorContext, dict[str, Any]]:
+    """Freeze the chapter's sources before Director can propose new events or entities."""
+    from packages.story_core.canon.review_snapshot import build_canon_review_snapshot
+    from packages.story_core.canon.schemas import item_feature_names
+    from packages.story_core.context.chapter_reading import seal_chapter_brief
+    from packages.story_core.context.prose_search import text_values
+    from packages.story_core.context.project_reader import ProjectContextReader
+    from packages.story_core.context.writer_context import _resolve_world_rules
+
+    root = Path(project_root)
+    system = _system_root(root)
+    context = context or _ensure_director_context(project_root=root, chapter_number=chapter_number)
+    contract = build_outline_execution_contract(context)
+    plan = contract.model_dump(mode="json", exclude_defaults=True) if contract else {}
+    entry = next((row for row in reversed(context.nearby_outline)
+                  if outline_chapter_number(row) == chapter_number), {})
+    if not entry and story is not None and story.current_chapter == chapter_number - 1:
+        entry = (story.outline_context or {}).get("chapter") or {}
+    if chapter_goal := entry.get("chapter_goal") or entry.get("goal"):
+        plan["chapter_goal"] = chapter_goal
+    if volume_goal := (context.volume or {}).get("goal"):
+        plan["volume_goal"] = volume_goal
+    query = " ".join((text_values(entry), rewrite_guidance)).strip()
+    project = legacy_project_view(system) or {}
+    state = legacy_state_view(system) or {}
+    rules, entities = {}, []
+    if system.is_dir():
+        reader = ProjectContextReader(system)
+        rules = reader.try_read_json("world-rules.json", kind="world-rules") or {}
+        for path in sorted((system / "entities").glob("*.json")):
+            card = reader.try_read_json(f"entities/{path.name}", kind="entity")
+            if card and card.get("lifecycle") == "active":
+                entities.append(card)
+    facts = [*context.continuity_ledger, *((state.get("progression_ledger") or {}).get("continuity_ledger") or [])]
+    scene_rules = rules.get("by_scene") or {}
+    world_rules = _resolve_world_rules(rules, {name for name in scene_rules if name in query})
+    snapshot = build_canon_review_snapshot(
+        project_root=root, chapter_number=chapter_number, registry=registry,
+        character_cards=legacy_active_characters(system) or context.character_cards,
+        entity_cards=entities, continuity_facts=facts, world_rules=world_rules,
+        reading_query=query, active_threads=context.foreshadowing, reading_reference=reference_text,
+    )
+    # Bind an existing identity to its chapter-bounded card without copying later attributes.
+    if registry is not None:
+        for card in snapshot["characters"]:
+            entity = registry.resolve(card["name"], "character")
+            if entity is not None:
+                card["entity_id"] = entity.entity_id
+    by_name = {card["name"]: card for card in snapshot["characters"]}
+    for entity in snapshot["entities"]:
+        card = by_name.get(entity["name"])
+        if card is None or entity["kind"] != "character":
+            continue
+        attributes = entity["attributes"]
+        if attributes.get("last_moved_chapter") and attributes.get("location"):
+            card["location"] = attributes["location"]
+        if attributes.get("inventory"):
+            card["inventory"] = attributes["inventory"]
+    unsafe = snapshot["diagnostics"]["unsafe_live_state_omitted"]
+    snapshot["scene_rules"] = {} if unsafe else scene_rules
+    requirements = list(project.get("author_constraints") or (state.get("author_constraints") if not unsafe else []) or [])
+    if story is not None and story.current_chapter == chapter_number - 1:
+        requirements.extend(story.author_constraints)
+    if contract:
+        requirements.extend(contract.must_not_write)
+    if rewrite_guidance.strip():
+        requirements.append(rewrite_guidance.strip())
+    item_features = {e["name"]: names for e in snapshot["entities"]
+                     if (names := item_feature_names(e["kind"], e["attributes"]))}
+    snapshot["item_features"] = item_features
+    seal_chapter_brief(snapshot, plan, list(dict.fromkeys(requirements)))
+    cards = _active_chapter_cards(snapshot)
+    context = context.model_copy(update={
+        "previous_chapter_summary": snapshot["reading"]["summary"],
+        "previous_chapter_tail": snapshot["reading"]["tail"], "continuity_ledger": snapshot["facts"],
+        "chapter_brief": snapshot["chapter_brief"], "chapter_brief_id": snapshot["chapter_brief_id"],
+        "character_cards": [_concise_character_card(c) for c in cards],
+        "active_entity_names": [c["name"] for c in cards], "item_features": item_features,
+        "foreshadowing": [t for t in snapshot["foreshadowing"] if t.get("status") not in {"resolved", "expired"}
+                          and t.get("action") != "resolved"],
+        "inventory": [] if unsafe else context.inventory,
+    })
+    return context, snapshot
+
+
+def _active_chapter_cards(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    return [card for card in snapshot["characters"]
+            if (card.get("lifecycle") or card.get("lifecycle_state") or "active") == "active"]
+
+
+def chapter_registry(registry, snapshot):
+    if not snapshot["diagnostics"]["unsafe_live_state_omitted"]:
+        return registry
+    from packages.story_core.canon.registry import CanonRegistry
+    bounded = CanonRegistry()
+    for card in _active_chapter_cards(snapshot):
+        if card.get("entity_id"):
+            bounded.add_character(name=card["name"], entity_id=card["entity_id"],
+                                  lifecycle="active", aliases=card.get("aliases") or [])
+    return bounded
+
+
+def writer_context_from_brief(project_root: Path, artifact: DirectorArtifact, snapshot: dict[str, Any]) -> WriterContext:
+    context = _ensure_writer_context(project_root=project_root, chapter_number=artifact.chapter_number,
+                                     director_artifact=artifact, include_memory=False)
+    scene_rules = [rule for beat in artifact.scene_beats for rule in snapshot["scene_rules"].get(beat.location, [])]
+    names = {r.name for r in artifact.entity_requirements} | {beat.location for beat in artifact.scene_beats}
+    entities = [{**entry["attributes"], "id": entry["entity_id"], "kind": entry["kind"],
+                 "name": entry["name"], "aliases": entry["aliases"], "lifecycle": entry["lifecycle"]}
+                for entry in snapshot["entities"]
+                if entry["name"] in names and entry["lifecycle"] != "retired"]
+    return context.model_copy(update={
+        "previous_tail": snapshot["reading"]["tail"], "continuity_facts": snapshot["facts"],
+        "chapter_brief": snapshot["chapter_brief"], "chapter_brief_id": snapshot["chapter_brief_id"],
+        "character_cards": _active_chapter_cards(snapshot),
+        "entity_cards": entities, "world_rules": list(dict.fromkeys([*snapshot["world_rules"], *scene_rules])),
+    })
 
 
 def _chapter_cast_names(
@@ -333,14 +454,17 @@ def _character_intents_for_context(
             result_source_out["result_source"] = "empty"
         return []
 
-    selected_story = story.model_copy(update={"characters": selected}, deep=True)
+    outline_context = dict(story.outline_context or {})
+    if context.chapter_brief_id:
+        outline_context.update(chapter_brief_id=context.chapter_brief_id,
+                               previous_chapter_summary=context.previous_chapter_summary)
+    selected_story = story.model_copy(update={"characters": selected, "outline_context": outline_context}, deep=True)
     # Give the character stage the same program-built contract the Director
     # will receive.  This keeps intent inside the current chapter boundary and
     # avoids making the character model infer a second plot plan from old
     # goal/obstacle fields.
     execution_contract = build_outline_execution_contract(context)
     if execution_contract is not None:
-        outline_context = dict(selected_story.outline_context or {})
         chapter_context = dict(
             outline_context.get("chapter")
             if isinstance(outline_context.get("chapter"), dict)
@@ -401,6 +525,7 @@ def _ensure_writer_context(
     project_root: Any,
     chapter_number: int,
     director_artifact: DirectorArtifact,
+    include_memory: bool = True,
 ) -> WriterContext:
     """Build a writer context, falling back to the legacy adapter
     when the canonical ``.story-system/`` artifacts are missing.
@@ -411,6 +536,7 @@ def _ensure_writer_context(
             project=project_root,
             chapter_number=chapter_number,
             director_artifact=director_artifact,
+            include_memory=include_memory,
         )
     except (FileNotFoundError, ValueError):
         pass
@@ -420,6 +546,7 @@ def _ensure_writer_context(
         project_root=project_root,
         chapter_number=chapter_number,
         director_artifact=director_artifact,
+        include_memory=include_memory,
     )
     if canonical is None:
         return legacy
@@ -433,10 +560,21 @@ def _ensure_writer_context(
     voice_context = legacy if has_current_voice or not any(
         getattr(canonical, field) for field in BOOK_WRITING_FIELDS
     ) else canonical
+    if "enabled_skill_ids" in project_payload or "enabled_skill_module_ids" in project_payload:
+        skill_ids, module_ids = legacy.enabled_skill_ids, legacy.enabled_skill_module_ids
+    else:
+        skill_ids = canonical.enabled_skill_ids or legacy.enabled_skill_ids
+        module_ids = canonical.enabled_skill_module_ids
+        if module_ids is None:
+            module_ids = legacy.enabled_skill_module_ids
     return canonical.model_copy(
         update={
             "project_title": canonical.project_title or legacy.project_title,
             "genre": canonical.genre or legacy.genre,
+            "publication_platform_id": project_payload.get(
+                "publication_platform_id", canonical.publication_platform_id
+            ),
+            "reader_channel_id": project_payload.get("reader_channel_id", canonical.reader_channel_id),
             **{field: getattr(voice_context, field) for field in BOOK_WRITING_FIELDS},
             "target_chapter_words": legacy.target_chapter_words or canonical.target_chapter_words,
             "rewrite_guidance": "\n".join(dict.fromkeys(filter(None,
@@ -449,14 +587,9 @@ def _ensure_writer_context(
             "entity_cards": canonical.entity_cards or legacy.entity_cards,
             "world_rules": canonical.world_rules or legacy.world_rules,
             "craft_modules": canonical.craft_modules or legacy.craft_modules,
-            "enabled_skill_ids": (
-                canonical.enabled_skill_ids or legacy.enabled_skill_ids
-            ),
-            "enabled_skill_module_ids": (
-                canonical.enabled_skill_module_ids
-                if canonical.enabled_skill_module_ids is not None
-                else legacy.enabled_skill_module_ids
-            ),
+            "project_skills": legacy.project_skills if "project_skills" in project_payload else canonical.project_skills,
+            "enabled_skill_ids": skill_ids,
+            "enabled_skill_module_ids": module_ids,
             "book_outline": canonical.book_outline or legacy.book_outline,
         }
     )
@@ -683,7 +816,7 @@ def _legacy_director_context(
     volume = legacy_volume_view(system_root_path, chapter_number) or {}
     # The director context reads ``number`` per chapter; the
     # adapter already translates this for us.
-    nearby = list(outline.get("chapters") or [])
+    nearby = [entry for entry in outline.get("chapters") or [] if abs(entry["number"] - chapter_number) <= 2]
     previous_summary = ""
     previous_tail = ""
     continuity_ledger: list[dict[str, Any]] = []
@@ -695,7 +828,6 @@ def _legacy_director_context(
         for entry in reversed(list(state.get("chapter_summaries") or [])):
             if isinstance(entry, dict) and entry.get("chapter_number") == chapter_number - 1:
                 previous_summary = str(entry.get("summary") or "")
-                previous_tail = str(entry.get("next_focus") or previous_summary)
                 continuity_ledger = _normalize_legacy_facts(entry.get("facts"))
                 break
         foreshadowing = list(state.get("foreshadowing") or [])
@@ -720,16 +852,17 @@ def _legacy_writer_context(
     project_root: Any,
     chapter_number: int,
     director_artifact: DirectorArtifact,
+    include_memory: bool = True,
 ) -> WriterContext:
     """Synthesise a writer context from the legacy ``.webnovel/`` shape."""
     from pathlib import Path
 
     system_root_path = Path(system_root)
-    previous = legacy_previous_chapter(system_root_path, chapter_number) or {}
-    character_cards = legacy_active_characters(system_root_path)
+    previous = (legacy_previous_chapter(system_root_path, chapter_number) or {}) if include_memory else {}
+    character_cards = legacy_active_characters(system_root_path) if include_memory else []
     state = legacy_state_view(system_root_path) or {}
-    world_facts = list(state.get("world_facts") or [])
-    progression_ledger = state.get("progression_ledger")
+    world_facts = list(state.get("world_facts") or []) if include_memory else []
+    progression_ledger = state.get("progression_ledger") if include_memory else None
     continuity_facts = (
         _normalize_legacy_facts(progression_ledger.get("continuity_ledger"))
         if isinstance(progression_ledger, dict)
@@ -739,8 +872,8 @@ def _legacy_writer_context(
         # Fall back to the previous chapter's ``facts`` so the
         # writer sees what just happened.
         continuity_facts = _normalize_legacy_facts(previous.get("facts"))
-    enabled_skill_ids = legacy_enabled_skill_ids(system_root_path)
     project_payload = legacy_project_view(system_root_path) or {}
+    enabled_skill_ids = resolve_enabled_skill_ids(project_payload, state)
     enabled_skill_module_ids = resolve_enabled_skill_module_ids(
         project_payload,
         state,
@@ -764,6 +897,8 @@ def _legacy_writer_context(
         director_artifact=director_artifact,
         project_title=project_title,
         genre=genre,
+        publication_platform_id=project_payload.get("publication_platform_id"),
+        reader_channel_id=project_payload.get("reader_channel_id"),
         **book_writing_preferences(project_payload, state),
         rewrite_guidance="\n".join(author_guidance),
         target_chapter_words=project_payload.get("target_chapter_words"),
@@ -773,6 +908,7 @@ def _legacy_writer_context(
         entity_cards=character_cards,  # characters double as entity cards in legacy shape
         world_rules=world_facts,
         craft_modules=[{"id": skill_id, "enabled": True} for skill_id in enabled_skill_ids],
+        project_skills=project_payload.get("project_skills", []),
         enabled_skill_ids=enabled_skill_ids,
         enabled_skill_module_ids=enabled_skill_module_ids,
     )
@@ -807,11 +943,11 @@ def plan_director_artifact(
     field directly, so the operator sees which runtime
     answered the director call.
     """
-    if context is None:
-        context = _ensure_director_context(
-            project_root=project_root, chapter_number=chapter_number
-        )
-        context = _attach_character_intents(context, story)
+    if context is None or not context.chapter_brief_id:
+        context, snapshot = prepare_chapter_inputs(project_root, chapter_number, None, story=story,
+                                                   context=context, rewrite_guidance=rewrite_guidance)
+        if story is not None and story.current_chapter == chapter_number - 1:
+            context = context.model_copy(update={"character_intents": _character_intents_for_context(story, context, chapter_number)})
     if rewrite_guidance.strip():
         context = context.model_copy(
             update={"rewrite_guidance": "\n".join(filter(None, (context.rewrite_guidance, rewrite_guidance.strip())))}
@@ -945,6 +1081,7 @@ def run_writer(
     rewrite_guidance: str = "",
     character_intents: list[SceneCharacterIntent] | None = None,
     defer_consistency_review: bool = False,
+    chapter_snapshot: dict[str, Any] | None = None,
 ) -> WriterPipelineResult:
     """Run the new writer pipeline for ``chapter_number``.
 
@@ -967,36 +1104,21 @@ def run_writer(
     from packages.story_core.opening_build.execution import verify_writer_planning
     verify_writer_planning(project_root, director_artifact)
     managed_generation = runtime is None and consistency_runtime is None
-    context = _ensure_writer_context(
-        project_root=project_root,
-        chapter_number=chapter_number,
-        director_artifact=director_artifact,
-    )
+    if chapter_snapshot is None:
+        _, chapter_snapshot = prepare_chapter_inputs(project_root, chapter_number, canon_registry,
+                                                    rewrite_guidance=rewrite_guidance,
+                                                    reference_text=director_artifact.model_dump_json())
+        canon_registry = chapter_registry(canon_registry, chapter_snapshot)
+    context = writer_context_from_brief(project_root, director_artifact, chapter_snapshot)
     if rewrite_guidance.strip():
         context = context.model_copy(
             update={"rewrite_guidance": "\n".join(filter(None, (context.rewrite_guidance, rewrite_guidance.strip())))}
         )
     canon = _ensure_canon_service(canon_registry, project_root)
-
-    # Build the factual-review boundary before entity preflight.  Prepared
-    # entities are writer-only proposals for this chapter and must not become
-    # "established facts" merely because the director requested them.
-    from packages.story_core.canon.review_snapshot import (
-        build_canon_review_snapshot,
-    )
-
-    canon_review_snapshot = build_canon_review_snapshot(
-        project_root=project_root,
-        chapter_number=chapter_number,
-        registry=canon.registry,
-        continuity_facts=list(context.continuity_facts or []),
-        character_cards=list(context.character_cards or []),
-        entity_cards=list(context.entity_cards or []),
-        world_rules=list(context.world_rules or []),
-    )
-    project_input = legacy_project_view(_system_root(project_root)) or {}
-    canon_review_snapshot["author_requirements"] = list(project_input.get("author_constraints") or []) + (
-        list(director_artifact.outline_contract.must_not_write) if director_artifact.outline_contract else [])
+    canon_review_snapshot = {**chapter_snapshot, "world_rules": context.world_rules}
+    if director_artifact.outline_contract:
+        canon_review_snapshot["author_requirements"] = list(dict.fromkeys(
+            [*chapter_snapshot["author_requirements"], *director_artifact.outline_contract.must_not_write]))
 
     preflight, prepared_entities = _preflight_entities(canon, director_artifact)
     context = _add_prepared_entities_to_context(context, prepared_entities)
@@ -1012,11 +1134,32 @@ def run_writer(
     automatic_revision: list[dict[str, Any]] = []
     if managed_generation:
         from packages.story_core.automatic_prose_revision import revise_contextually
-        from packages.story_core.contextual_prose_review import chapter_review_plan
+        from packages.story_core.contextual_prose_review import chapter_review_plan, project_review_skills
+        from packages.story_core.publication_platforms import publication_platform_context
 
+        platform = publication_platform_context(
+            request.publication_platform_id, "prose",
+            reader_channel_id=request.reader_channel_id, chapter_number=chapter_number,
+        )
+
+        upstream_plan = chapter_review_plan(project_root, chapter_number)
+        if director_artifact.outline_contract is not None:
+            upstream_plan["must_include"] = director_artifact.outline_contract.must_include
         result, contextual_review, automatic_revision = revise_contextually(agent, request, result, {
-            "upstream_chapter_plan": chapter_review_plan(project_root, chapter_number),
+            "chapter_brief": context.chapter_brief,
+            "chapter_brief_id": context.chapter_brief_id,
+            "upstream_chapter_plan": upstream_plan,
+            **project_review_skills(request.project_skills),
             "chapter_number": chapter_number, "genre": context.genre,
+            **({
+                "publication_platform": platform,
+                "writing_preferences": {
+                    "writing_style": request.writing_style,
+                    "writing_guidance": request.writing_guidance,
+                    "writing_reference": request.writing_reference,
+                    "rewrite_guidance": request.rewrite_guidance,
+                },
+            } if platform else {}),
             "character_cards": context.character_cards,
             "director_artifact": director_artifact.model_dump(mode="json"),
         })
@@ -1568,6 +1711,8 @@ def _build_writer_request(
         director_artifact=director_artifact,
         project_title=context.project_title,
         genre=context.genre,
+        publication_platform_id=context.publication_platform_id,
+        reader_channel_id=context.reader_channel_id,
         writing_style=context.writing_style,
         writing_guidance=context.writing_guidance,
         writing_reference=context.writing_reference,
@@ -1577,11 +1722,14 @@ def _build_writer_request(
         acceptance_chars=acceptance_chars(context.target_chapter_words),
         repair_length=True,
         previous_tail=context.previous_tail,
+        chapter_brief=context.chapter_brief,
+        chapter_brief_id=context.chapter_brief_id,
         continuity_facts=list(context.continuity_facts),
         character_cards=list(context.character_cards),
         entity_cards=list(context.entity_cards),
         world_rules=list(context.world_rules),
         craft_modules=list(context.craft_modules),
+        project_skills=context.project_skills,
         enabled_skill_ids=list(context.enabled_skill_ids),
         enabled_skill_module_ids=(
             list(context.enabled_skill_module_ids)
@@ -1649,10 +1797,12 @@ def run_modular_pipeline(
         record_writer_stage,
     )
 
-    director_context = _ensure_director_context(
-        project_root=project_root,
-        chapter_number=chapter_number,
-    )
+    director_context, chapter_snapshot = prepare_chapter_inputs(project_root, chapter_number, canon_registry,
+                                                               story=story, rewrite_guidance=rewrite_guidance)
+    canon_registry = chapter_registry(canon_registry, chapter_snapshot)
+    if (chapter_snapshot["diagnostics"]["unsafe_live_state_omitted"] and story is not None
+            and story.current_chapter != chapter_number - 1):
+        story = None
     character_intents: list[dict[str, Any]] = []
     character_started: float | None = None
     if story is not None:
@@ -1756,7 +1906,10 @@ def run_modular_pipeline(
         runtime=writer_runtime,
         consistency_runtime=consistency_runtime,
         rewrite_guidance=rewrite_guidance,
-        defer_consistency_review=True,
+        # Managed generation records its chapter-brief review before extraction.
+        # An injected reviewer checks prose and proposed changes together below.
+        defer_consistency_review=writer_runtime is not None or consistency_runtime is not None,
+        chapter_snapshot=chapter_snapshot,
     )
     report_generation_progress(
         {
@@ -1786,11 +1939,15 @@ def run_modular_pipeline(
     )
     extractor_started = _time.monotonic()
     if fact_extractor is None:
-        fact_extractor = FactExtractor()
+        feature_runtime = consistency_runtime
+        if feature_runtime is None and writer_runtime is None:
+            feature_runtime = _default_consistency_runtime(project_root)
+        fact_extractor = FactExtractor(feature_runtime=feature_runtime)
     delta = fact_extractor.extract(
         FactExtractorContext(
             body=writer_result.body,
             chapter_number=chapter_number,
+            chapter_brief_id=chapter_snapshot["chapter_brief_id"],
             director_artifact=director_result.artifact,
             fact_artifact=_fact_extractor_director_view(director_result.artifact),
             canon_view=_canon_view_for(

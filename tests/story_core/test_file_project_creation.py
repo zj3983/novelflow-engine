@@ -512,8 +512,8 @@ def test_failed_initialization_removes_temporary_directory(tmp_path, monkeypatch
 def test_incomplete_project_payload_is_not_published(tmp_path, monkeypatch):
     original_write = file_project_creation._write_project_files
 
-    def write_incomplete(root, project_id, spec):
-        original_write(root, project_id, spec)
+    def write_incomplete(root, project_id, spec, selection):
+        original_write(root, project_id, spec, selection)
         project = {"project_id": project_id}
         master = read_json(root / ".story-system/MASTER_SETTING.json")
         master["project"] = project
@@ -541,8 +541,8 @@ def test_incomplete_project_payload_is_not_published(tmp_path, monkeypatch):
 def test_invalid_opening_brief_is_not_published(tmp_path, monkeypatch):
     original_write = file_project_creation._write_project_files
 
-    def write_invalid_brief(root, project_id, spec):
-        original_write(root, project_id, spec)
+    def write_invalid_brief(root, project_id, spec, selection):
+        original_write(root, project_id, spec, selection)
         (root / ".webnovel/opening_brief.json").write_text(
             json.dumps({"idea": spec.idea}, ensure_ascii=False),
             encoding="utf-8",

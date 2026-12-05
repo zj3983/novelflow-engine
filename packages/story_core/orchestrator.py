@@ -77,7 +77,7 @@ from packages.story_core.pipeline.context_stage import (
 from packages.story_core.pipeline.planning_stage import resolve_chapter_plan
 from packages.story_core.pipeline.simulation_stage import prepare_simulation_stage
 from packages.story_core.pipeline.writing_stage import generate_chapter_body
-from packages.story_core.pipeline.quality_stage import QualityStageCallbacks, run_quality_stage
+from packages.story_core.slang_research import add_slang_references
 from packages.story_core.pipeline.review_revision_stage import (
     ReviewRevisionCallbacks,
     ReviewRevisionResult,
@@ -97,66 +97,6 @@ from packages.story_core.model_gateway import (
     normalize_model_error,
     provider_definition,
 )
-from packages.story_core.memory import (
-    apply_post_chapter_updates,
-    build_character_cards,
-    build_foreshadowing,
-    maybe_update_arc_recap,
-    retrieve_relevant_memories,
-)
-from packages.story_core.models import DirectorDecision, StageRuntimeEntry, StoryState
-from packages.story_core.novel_type_catalog import (
-    normalize_novel_type_id,
-    normalize_novel_type_ids,
-    novel_type_prompt_context,
-    runtime_novel_type,
-)
-from packages.story_core.planner import build_chapter_title, build_conflict_summary, build_event_beat, compute_chapter_cadence, plan_next_outline
-from packages.story_core.post_draft_memory import (
-    build_post_draft_memory_prompt,
-    fallback_post_draft_memory,
-    normalize_post_draft_memory,
-)
-from packages.story_core.adversarial_cut_review import build_expression_patch_suggestions, review_adversarial_cuts
-from packages.story_core.ai_flavor_review import review_ai_flavor
-from packages.story_core.cold_reader_review import review_cold_reader_experience
-from packages.story_core.prose_quality_review import review_prose_quality
-from packages.story_core.prose_rule_review import (
-    CRITICAL_PROMPT_RULES,
-    PROMPT_CRAFT_GUARDS,
-    review_critical_prose_rules,
-    review_director_result_leak,
-)
-from packages.story_core.prose_style_review import review_prose_style
-from packages.story_core.character_portraits import build_scene_portrait_slice
-from packages.story_core.reader_feel_review import review_reader_feel
-from packages.story_core.plot_spine_review import review_plot_spine_completion
-from packages.story_core.quality import validate_bundle
-from packages.story_core.runtime import record_stage_runtime
-from packages.story_core.runtime_config import resolve_stage_runtime
-from packages.story_core.revision_safety import choose_best_revision
-from packages.story_core.simplified_review import build_simplified_review
-from packages.story_core.spot_fix_patch import apply_spot_fix_patches
-from packages.story_core.style_coach import build_style_guidance
-from packages.story_core.writing_learning import learning_snapshot, lessons_from_quality_report, merge_writing_lessons
-from packages.story_core.writing_taskbook import (
-    ensure_writing_taskbook,
-    format_taskbook_brief_section,
-    format_taskbook_prompt_section,
-    writer_facing_text,
-)
-from packages.story_core.world_consistency_review import review_world_event_consistency
-from packages.story_core.writing_packet import writing_power_system_context
-from packages.story_core.world_pulse import advance_world_pulse
-from packages.story_core.skill_packs import skill_pack_prompt_context
-from packages.story_core.prompt_modules import replaceable_slots
-from packages.story_core.prompt_templates import (
-    get_effective_prompt_template,
-    get_effective_prompt_template_source,
-    render_prompt_template,
-)
-from packages.story_core.prompt_call_log import finish_prompt_call, start_prompt_call
-from packages.story_core.dialogue_context import build_dialogue_context
 from packages.story_core.memory import (
     apply_post_chapter_updates,
     build_character_cards,
@@ -428,25 +368,6 @@ def _persist_review_report(chapter_number: int, body: str, writing_review: dict[
         return output_path
     except Exception:
         return None
-
-
-def _extract_text_message(response: dict) -> str:
-    try:
-        message = response["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError):
-        return ""
-    content = message.get("content", "")
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, dict) and block.get("text"):
-                parts.append(str(block["text"]))
-            elif isinstance(block, str):
-                parts.append(block)
-        return "\n".join(parts).strip()
-    if isinstance(content, dict):
-        return str(content.get("text", "")).strip()
-    return str(content).strip()
 
 
 def _chapter_char_count(text: str) -> int:
@@ -769,16 +690,6 @@ def _character_context_summary_for_prompt(context: dict[str, Any]) -> dict[str, 
             }
         )
     return {"selection": context.get("selection"), "requested_names": context.get("requested_names", [])[:4], "cards": brief_cards}
-
-
-def _progress_character_cards(story: StoryState, plan: dict[str, Any] | None = None, max_items: int = 3) -> dict[str, Any]:
-    context = _character_context_for_prompt(story, plan, max_items=max_items)
-    summary = _character_context_summary_for_prompt(context)
-    return {
-        "selection": summary.get("selection"),
-        "requested_names": summary.get("requested_names", []),
-        "cards": summary.get("cards", []),
-    }
 
 
 def _review_progress_snapshot(review: dict[str, Any] | None) -> dict[str, Any]:
@@ -2666,37 +2577,6 @@ def _extract_equipment_ledger_updates(body: str) -> dict:
     return updates
 
 
-def _inject_continuity_anchors(memory_constraints: dict, chapter_summary_data: dict, body: str) -> list[str]:
-    anchors = _merge_unique_compact(
-        _extract_economy_anchors(body, max_items=8),
-        _extract_system_anchors(body, max_items=10),
-        max_items=14,
-        item_chars=150,
-    )
-    if not anchors:
-        return []
-    memory_constraints["must_keep_facts"] = _merge_unique_compact(
-        memory_constraints.get("must_keep_facts", []),
-        anchors,
-        max_items=14,
-        item_chars=150,
-    )
-    chapter_summary_data["facts"] = _merge_unique_compact(
-        chapter_summary_data.get("facts", []),
-        anchors,
-        max_items=14,
-        item_chars=150,
-    )
-    equipment_updates = _extract_equipment_ledger_updates(body)
-    if equipment_updates:
-        current_updates = memory_constraints.get("ledger_updates", {})
-        memory_constraints["ledger_updates"] = _merge_ledger_dict(
-            current_updates if isinstance(current_updates, dict) else {},
-            equipment_updates,
-        )
-    return anchors
-
-
 def _normalize_chapter_summary(raw_summary: object, chapter_number: int) -> dict:
     if not isinstance(raw_summary, dict):
         return {
@@ -2715,62 +2595,6 @@ def _normalize_chapter_summary(raw_summary: object, chapter_number: int) -> dict
         "next_focus": compact_text(str(raw_summary.get("next_focus", "")).strip(), 160),
         "chapter_title": compact_text(str(raw_summary.get("chapter_title", "")).strip(), 60),
     }
-
-
-def _opening_phase_name(chapter_number: int, *, is_game: bool = True) -> str:
-    if not is_game:
-        if chapter_number <= 3:
-            return f"黄金三章第{chapter_number}章：推进当前核心矛盾，兑现一个具体进展，并留下下一步行动"
-        return "常规连载章节：目标、行动、结果、代价和章末钩子"
-    if chapter_number == 1:
-        return "黄金三章第1章：立世界、立主角、立核心能力、完成第一次有效验证"
-    if chapter_number == 2:
-        return "黄金三章第2章：把本书核心优势转成任务、装备、关系或路线上的具体领先"
-    if chapter_number == 3:
-        return "黄金三章第3章：第一个小高潮、明确敌对压力、确立长期成长路线"
-    return "常规连载章节：目标、行动、收益、压力、钩子循环"
-
-
-def _review_protagonist_names(event_plan: dict[str, Any], simulation_plan: dict[str, Any] | None = None) -> tuple[str, ...]:
-    """Extract likely protagonist names for local prose reviewers.
-
-    The prose-rule reviewer can only detect "the protagonist never speaks" if
-    it knows which names belong to the lead. Director plans already carry this
-    in ordered_actions; keep the extraction narrow so NPC names do not flood
-    the speech gate.
-    """
-
-    names: list[str] = []
-
-    def add(value: object) -> None:
-        name = str(value or "").strip()
-        if not name or len(name) > 12:
-            return
-        if name in {"主角", "玩家", "散人", "NPC", "系统", "旁人", "众人"}:
-            return
-        if name not in names:
-            names.append(name)
-
-    def scan_plan(plan: dict[str, Any]) -> None:
-        primary = plan.get("primary_conflict")
-        if isinstance(primary, dict):
-            add(primary.get("lead"))
-        for action in plan.get("ordered_actions") or []:
-            if isinstance(action, dict):
-                add(action.get("name"))
-
-    if isinstance(event_plan, dict):
-        scan_plan(event_plan)
-    if isinstance(simulation_plan, dict):
-        nested_event_plan = simulation_plan.get("event_plan")
-        if isinstance(nested_event_plan, dict):
-            scan_plan(nested_event_plan)
-        performance = simulation_plan.get("character_performance")
-        if isinstance(performance, dict):
-            for name in performance.keys():
-                add(name)
-
-    return tuple(names[:4])
 
 
 def _story_review_genre_context(story: StoryState) -> dict[str, Any]:
@@ -3107,41 +2931,6 @@ def _chapter_review_min_chars(simulation_plan: dict[str, Any] | None) -> int:
 
 
 
-def _governance_prompt_section(governance: dict[str, Any] | None) -> str:
-    if not isinstance(governance, dict) or not governance:
-        return "## 本章事实边界\n按已有事实写，不输出工作流字段或说明文字。"
-    chapter_intent = governance.get("chapter_intent", {}) if isinstance(governance.get("chapter_intent"), dict) else {}
-    rule_stack = governance.get("rule_stack", {}) if isinstance(governance.get("rule_stack"), dict) else {}
-    governance_review = governance.get("governance_review")
-    if not isinstance(governance_review, dict):
-        governance_review = review_chapter_governance(governance)
-    governance_gate = governance_quality_gate(governance)
-    lines = ["## 本章事实边界"]
-    if governance_gate.get("blocking"):
-        lines.append("当前事实边界有冲突；只按下面能确认的事实写，冲突项不要写进正文。")
-    lines.append("把事实写成场景、动作、对话、物件反馈或界面反馈，不写成规则解释。")
-    include = compact_list(chapter_intent.get("must_include", []), max_items=8, item_chars=90)
-    avoid = compact_list(chapter_intent.get("must_avoid", []), max_items=8, item_chars=90)
-    hard_facts = compact_list(rule_stack.get("hard_facts", []), max_items=8, item_chars=100)
-    soft_guidance = compact_list(rule_stack.get("soft_guidance", []), max_items=4, item_chars=100)
-    if include:
-        lines.append("本章要出现：")
-        lines.extend(f"- {item}" for item in include)
-    if avoid:
-        lines.append("不要提前写：")
-        lines.extend(f"- {item}" for item in avoid)
-    ending_change = str(chapter_intent.get("ending_change") or "").strip()
-    if ending_change:
-        lines.append(f"章尾变化：{ending_change}")
-    if hard_facts and not governance_gate.get("blocking"):
-        lines.append("不能改的事实：")
-        lines.extend(f"- {item}" for item in hard_facts)
-    if soft_guidance:
-        lines.append("写法提醒：")
-        lines.extend(f"- {item}" for item in soft_guidance)
-    return "\n".join(lines)
-
-
 def _governance_bundle_view(chapter_number: int, plan: dict[str, Any]) -> SimpleNamespace:
     return SimpleNamespace(
         chapter_number=chapter_number,
@@ -3242,14 +3031,10 @@ class StoryOrchestrator:
         # workbench drives the new pipeline end-to-end.
         self._use_modular_agents = bool(use_modular_agents)
         self._project_root = project_root
-        # The fact extractor is shared between the orchestrator and
-        # the candidate-save path so both see the same shape. The
-        # default factory produces a model-less extractor; callers
-        # that want the model-backed path swap in a runtime-bearing
-        # instance via ``set_fact_extractor``. This is the seam Task
-        # 14 will tighten when the orchestrator owns the canon
-        # registry and can pass a real view to the extractor.
+        # An explicit override also applies to modular runs. The standalone
+        # accessor's cached offline extractor does not override a live run.
         self._fact_extractor: Any | None = None
+        self._offline_fact_extractor: Any | None = None
 
     @property
     def use_modular_agents(self) -> bool:
@@ -3263,13 +3048,15 @@ class StoryOrchestrator:
         module does not eagerly pull the fact-extractor package (the
         extractor is only relevant for the candidate-save path).
         """
-        if self._fact_extractor is None:
+        if self._fact_extractor is not None:
+            return self._fact_extractor
+        if self._offline_fact_extractor is None:
             from packages.story_core.agents.fact_extractor import (
                 build_default_extractor,
             )
 
-            self._fact_extractor = build_default_extractor()
-        return self._fact_extractor
+            self._offline_fact_extractor = build_default_extractor()
+        return self._offline_fact_extractor
 
     def set_fact_extractor(self, extractor: Any) -> None:
         """Install a custom ``FactExtractor`` (used by tests and CLI)."""
@@ -3318,14 +3105,13 @@ class StoryOrchestrator:
         ``generate_next_chapter_bundle`` is unchanged so the
         existing test suite keeps working.
         """
-        from packages.story_core.agents.fact_extractor import FactExtractor
         from packages.story_core.agents.pipeline import run_modular_pipeline
         from packages.story_core.persistence.workflow_artifact_store import (
             WorkflowArtifactStore,
         )
 
         if fact_extractor is None:
-            fact_extractor = self.fact_extractor() or FactExtractor()
+            fact_extractor = self._fact_extractor
         if workflow_store is None:
             workflow_store = WorkflowArtifactStore(project_root)
         if job_id is None:
@@ -4153,6 +3939,7 @@ class StoryOrchestrator:
         director_runtime: Any | None = None,
         writer_runtime: Any | None = None,
         fact_extractor: Any | None = None,
+        consistency_runtime: Any | None = None,
         character_agent: Any | None = None,
     ):
         # The workbench path: route through the new modular
@@ -4176,12 +3963,22 @@ class StoryOrchestrator:
                     director_runtime=director_runtime,
                     writer_runtime=writer_runtime,
                     fact_extractor=fact_extractor,
+                    consistency_runtime=consistency_runtime,
                     character_agent=character_agent,
                 )
-        return ChapterPipeline().run(
+        bundle = ChapterPipeline().run(
             story,
             generate_bundle=self._generate_next_chapter_bundle,
         )
+        if any(skill.enabled and skill.purpose == "reviewer" for skill in story.project_skills):
+            from packages.story_core.contextual_prose_review import apply_contextual_review, project_review_skills, review_contextual_prose
+            report = review_contextual_prose(bundle.body, {
+                **project_review_skills(story.project_skills),
+                "chapter_number": bundle.chapter_number, "upstream_chapter_plan": bundle.event_plan,
+                "character_cards": bundle.character_cards, "scene_cards": bundle.scene_cards,
+            })
+            bundle.quality_report = apply_contextual_review(bundle.quality_report, report)
+        return bundle
 
     def _generate_next_chapter_bundle_via_modular_agents(
         self,
@@ -4281,14 +4078,21 @@ class StoryOrchestrator:
         # Managed generation reviews/revises before fact extraction. Reuse the
         # final body-matched review; do not review once more after extracting facts.
         if director_runtime is None and writer_runtime is None and consistency_runtime is None:
-            from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_plan
+            from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_plan, project_review_skills
+            from packages.story_core.publication_platforms import publication_platform_context
             from hashlib import sha256
 
             contextual = getattr(bundle, "contextual_review", None) or {}
             if contextual.get("body_sha256") != sha256(legacy_bundle.body.encode()).hexdigest():
+                platform = publication_platform_context(
+                    bundle.writer_context.publication_platform_id, "prose",
+                    reader_channel_id=bundle.writer_context.reader_channel_id, chapter_number=chapter_number,
+                )
                 contextual = review_contextual_prose(legacy_bundle.body, {
                 "upstream_chapter_plan": chapter_review_plan(project_root, chapter_number),
+                **project_review_skills(story.project_skills),
                 "chapter_number": chapter_number, "genre": story.genre, "style": story.style,
+                **({"publication_platform": platform} if platform else {}),
                 "character_cards": legacy_bundle.character_cards,
                 "chapter_intent": legacy_bundle.chapter_intent, "scene_cards": legacy_bundle.scene_cards,
                 "previous_summary": [item.model_dump(mode="json") if hasattr(item, "model_dump") else item for item in list(story.chapter_summaries or [])[-2:]],
@@ -4585,6 +4389,16 @@ class StoryOrchestrator:
             working_story,
             chapter_number,
             writer_plan,
+        )
+        body_prompt = add_slang_references(
+            body_prompt, skill_ids=working_story.enabled_skill_ids,
+            module_ids=working_story.enabled_skill_module_ids,
+            scene="\n".join(
+                " ".join((card.get("location", ""), card.get("purpose", ""), card.get("conflict", ""),
+                          *card.get("must_show", [])))
+                for card in scene_cards
+            ) or str(chapter_seed.get("outline_anchor") or ""),
+            guidance=working_story.writing_guidance,
         )
         writer_skill_context = _skill_context_for_prompt(
             working_story,

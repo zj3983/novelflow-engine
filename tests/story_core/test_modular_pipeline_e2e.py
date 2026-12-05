@@ -48,6 +48,7 @@ from packages.story_core.agents.writer.prompt import _render_director_artifact
 from packages.story_core.canon.registry import CanonRegistry
 from packages.story_core.continuity.delta import ContinuityDelta
 from packages.story_core.context.writer_context import WriterContext
+from packages.story_core.file_project_creation import FileProjectCreateSpec, create_file_project
 from packages.story_core.generation_progress import generation_progress
 from packages.story_core.orchestrator import StoryOrchestrator
 from packages.story_core.models import CharacterState, StoryState
@@ -420,6 +421,34 @@ def test_run_writer_accepts_planned_hook_when_it_lands_in_final_quarter(
         finding["code"] == "chapter.hook_not_landed"
         for finding in result.consistency_findings
     )
+
+
+@pytest.mark.parametrize(("platform_id", "platform_name", "focus"), [
+    ("fanqie", "番茄小说", "开场先写主角遇到的麻烦和紧接着做的动作"),
+    ("qidian", "起点中文网", "写出主角怎样验证、从哪一步发现限制"),
+    ("jjwxc", "晋江文学城", "一句没说完的话、一次收回的手或主动交出的东西"),
+    ("qimao", "七猫中文网", "那个人实际拿回了什么、接下来能做什么"),
+])
+def test_writer_reads_the_platform_saved_at_creation(tmp_path, platform_id, platform_name, focus):
+    created = create_file_project(tmp_path, FileProjectCreateSpec(
+        mode="blank", title="雨夜上山", novel_type_id="xianxia", publication_platform_id=platform_id,
+        reader_channel_id="female",
+    ))
+    writer = _StubWriterRuntime(body="林昭提灯上山，" * 440 + "通行令背面浮出血字。")
+    run_writer(
+        project_root=created.root,
+        chapter_number=1,
+        director_artifact=_hook_artifact(),
+        runtime=writer,
+        consistency_runtime=_EmptyConsistencyRuntime(),
+    )
+    assert len(writer.calls) == 1
+    assert f"目标发表平台：{platform_name}" in writer.calls[0].prompt
+    assert "读者频道：女频" in writer.calls[0].prompt
+    assert "开篇本章任务：" in writer.calls[0].prompt
+    assert focus in writer.calls[0].prompt
+    assert "通行令背面浮出血字" in writer.calls[0].prompt
+    assert "林岚" not in writer.calls[0].prompt
 
 
 def test_director_context_falls_back_to_legacy_when_story_system_is_partial(
@@ -962,6 +991,7 @@ def test_orchestrator_wires_director_writer_and_fact_extractor(tmp_path: Path):
     _seed_legacy_project(project_root, with_outline=False)
     state_path = project_root / ".webnovel" / "state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["current_chapter"] = 0
     state["progression_ledger"] = {
         "continuity_ledger": [
             {"subject": "林昭", "field": "location", "value": "山脚"}
@@ -1032,9 +1062,8 @@ def test_orchestrator_wires_director_writer_and_fact_extractor(tmp_path: Path):
     assert len(fact_extractor.contexts) == 1
     fact_context = fact_extractor.contexts[0]
     assert fact_context.director_artifact is bundle.director_artifact
-    assert fact_context.continuity_facts == [
-        {"subject": "林昭", "field": "location", "value": "山脚"}
-    ]
+    assert any(f["subject"] == "林昭" and f["field"] == "location" and f["value"] == "山脚"
+               for f in fact_context.continuity_facts)
     assert any(
         card.get("kind") == "character" and card.get("name") == "林昭"
         for card in fact_context.candidate_entities

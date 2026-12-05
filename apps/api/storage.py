@@ -558,17 +558,21 @@ def _sync_project_character_profiles(story: StoryState, project: NovelProject) -
         )
 
 
-def _sync_project_generation_context(story: StoryState, project: NovelProject, *, has_history: bool) -> None:
-    story.author_constraints = list(project.author_constraints)
-    story.world_context = deepcopy(project.world_blueprint or {})
-    story.world_facts = _project_world_facts(project)
+def sync_project_skills(story: StoryState, project: NovelProject) -> None:
     story.enabled_skill_ids = list(project.enabled_skill_ids)
+    story.project_skills = list(project.project_skills)
     story.enabled_skill_module_ids = (
         list(project.enabled_skill_module_ids)
         if project.enabled_skill_module_ids is not None
         else None
     )
 
+
+def _sync_project_generation_context(story: StoryState, project: NovelProject, *, has_history: bool) -> None:
+    story.author_constraints = list(project.author_constraints)
+    story.world_context = deepcopy(project.world_blueprint or {})
+    story.world_facts = _project_world_facts(project)
+    sync_project_skills(story, project)
     genre_ids, _ = _project_genre_selection(project)
     primary_genre = genre_ids[0] if genre_ids else ""
     if primary_genre and primary_genre != "game_webnovel":

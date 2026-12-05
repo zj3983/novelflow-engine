@@ -1,5 +1,6 @@
 import { fetchJson, fileProjectPath, isFileProjectId } from "./api-client";
 import type {
+  ChapterWindowGenerationResponse,
   ForeshadowingEntry,
   ForeshadowingResponse,
   GeneratedOutlinePlanResponse,
@@ -66,8 +67,9 @@ export async function fetchProjectRollingOutline(projectId: string): Promise<Rol
   return await fetchJson(`${fileProjectPath(projectId)}/outline/rolling`, { method: "GET" });
 }
 
-export async function saveSceneOutline(projectId: string, chapter: RollingOutlineChapter): Promise<RollingOutlineChapter> {
-  const fields = Object.fromEntries(["chapter_number", "title", "chapter_goal", "core_conflict", "cast", "scenes", "gain", "cost", "foreshadowing", "hook", "state_delta"].map(key => [key, chapter[key as keyof RollingOutlineChapter]]));
+export async function saveSceneOutline(projectId: string, chapter: RollingOutlineChapter, summaryOnly = false): Promise<RollingOutlineChapter> {
+  const keys = summaryOnly ? ["title", "chapter_goal"] : ["chapter_number", "title", "chapter_goal", "core_conflict", "cast", "scenes", "gain", "cost", "foreshadowing", "hook", "state_delta"];
+  const fields = Object.fromEntries(keys.map(key => [key, chapter[key as keyof RollingOutlineChapter]]));
   const response = await fetchJson<{ chapter: RollingOutlineChapter }>(
     `${fileProjectPath(projectId)}/outline/rolling-chapter/${chapter.chapter_number}`,
     { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...fields, base_version: chapter.edit_version }) },
@@ -113,6 +115,19 @@ export async function generateVolumeDetail(
       body: JSON.stringify({ guidance }),
     },
     VOLUME_DETAIL_TIMEOUT_MS,
+  );
+}
+
+export async function generateChapterWindow(projectId: string, guidance = ""): Promise<ChapterWindowGenerationResponse> {
+  requireFileProject(projectId, "volume_workflow_requires_file_project");
+  return await fetchJson(
+    `${fileProjectPath(projectId)}/outline/chapter-window`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ guidance }),
+    },
+    OUTLINE_GENERATION_TIMEOUT_MS,
   );
 }
 

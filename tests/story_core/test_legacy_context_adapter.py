@@ -191,9 +191,8 @@ def test_legacy_previous_chapter_uses_state_summary(tmp_path):
     prev = legacy_previous_chapter(tmp_path / ".story-system", chapter_number=2)
     assert prev is not None
     assert prev["summary"] == "首章摘要"
-    # ``tail`` defaults to ``next_focus`` so the writer context
-    # gets a usable opening hook.
-    assert prev["tail"] == "次章钩子"
+    assert prev["tail"] == ""
+    assert prev["next_focus"] == "次章钩子"
 
 
 def test_legacy_previous_chapter_returns_none_for_first_chapter(tmp_path):

@@ -5,6 +5,14 @@ from typing import Any, Mapping
 
 
 OUTLINE_TEMPLATE_VERSION = "novel-outline-template/v1"
+OUTLINE_EVENT_GUIDANCE = (
+    "总纲和卷纲串起改变人物去向的几件事。章纲的 action 用两三句写谁遇到了什么、"
+    "做了什么、事情最后怎样了。遇到“清算对手”“守住成果”“关系升级”，要说出当事人、"
+    "所争的东西或决定，以及谁拿回了什么、改了主意或愿意做哪件事。"
+    "例如“失主认出伞柄上的刻字，掌柜从抽屉里取出押金还给她”。示例只示范措辞。"
+    "按本书人物、已有物件和时间顺序写。转折、得失和对手反应各写不同的事，"
+    "可选项没有对应事件就留空。"
+)
 
 _OVERALL_FIELDS = [
     "core_selling_point",

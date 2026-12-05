@@ -261,7 +261,7 @@ def test_rolling_store_treats_legacy_chapters_as_already_filled(
             {
                 "chapter_number": n,
                 "title": f"第{n}章",
-                "chapter_goal": "…",
+                "chapter_goal": "找到地下城的入口。",
                 "source": "legacy",
             }
             for n in (148, 149, 150)

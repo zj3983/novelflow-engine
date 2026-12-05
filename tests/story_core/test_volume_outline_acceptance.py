@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from packages.story_core.agents.pipeline import _ensure_director_context
 from packages.story_core.file_project_store import FileProjectStore
 from packages.story_core.models import ChapterSummary, TimelineEvent
 from packages.story_core.outline_planning_generation import GeneratedChapterWindow
@@ -242,7 +243,7 @@ class _ChapterEngine:
         return SimpleNamespace(
             chapter_number=51,
             chapter_title="独立维修的第一步",
-            body=("林修按照新卷细纲查验账册，拿到了第一条可核验的线索。\n" * 220),
+            body=("林修按照新卷细纲查验账册，拿到了第一条可核验的线索。\n" * 165),
             cadence="measured",
             next_outline="追查提前离开的签名人。",
             updated_story=updated_story,
@@ -289,3 +290,52 @@ def test_completed_volume_can_design_detail_and_generate_next_chapter(tmp_path) 
     assert generated["chapter_title"] == "独立维修的第一步"
     assert generated["candidate"]["chapter_number"] == 51
     assert store.state()["current_chapter"] == 50
+
+
+def test_candidate_can_be_written_with_only_its_own_chapter_outlined(tmp_path) -> None:
+    store = _make_project(tmp_path / "single-chapter")
+    store.design_next_volume(_LifecycleGenerator())
+    outline = store.project_outline()
+    outline["chapters"] = [{
+        "chapter_number": 51,
+        "title": "独立维修的第一步",
+        "action": "林修把账册上的第二个签名和出入记录逐行对照。",
+    }]
+    store.update_project_outline(outline)
+
+    workflow = store.require_volume_detail_for_prose(51)
+    assert workflow["detail_status"] == "partial"
+    assert workflow["window_missing_chapters"] == [52, 53, 54]
+    generated = store.generate_next_chapter(engine=_ChapterEngine(), persist=False)
+    assert generated["candidate"]["chapter_number"] == 51
+    assert store.state()["current_chapter"] == 50
+
+
+def test_sparse_canonical_native_and_rolling_sources_reach_the_director(tmp_path) -> None:
+    store = _make_project(tmp_path / "mixed-sources")
+    store.design_next_volume(_LifecycleGenerator())
+    outline = store.project_outline()
+    outline["chapters"] = [
+        {"chapter_number": 51, "title": "手改账册", "scene_chain": [{"action": "林修辨认私印。"}]},
+        {"chapter_number": 52, "title": "待填", "action": "待补充"},
+        {"chapter_number": 53, "goal": "旧版剧情。"},
+    ]
+    store.update_project_outline(outline)
+    store._write_json(store.story_system_dir / "outline.json", {"chapters": [
+        {"number": 51, "summary": "已废弃的旧安排。"},
+        {"number": 52, "summary": "保管人交出第三本账册。"},
+    ]})
+    store._write_json(store.story_system_dir / "outline-generation" / "rolling_outline.json", {"chapters": [
+        {"chapter_number": 51, "title": "占位", "chapter_goal": "TBD"},
+        {"chapter_number": 53, "chapter_goal": "证人亲自指认保管人。", "source": "manual"},
+    ]})
+
+    assert store.volume_workflow_status(51)["window_missing_chapters"] == [54]
+    generator = _LifecycleGenerator()
+    assert store.generate_chapter_window(generator)["generated_chapter_numbers"] == [54]
+    assert generator.detail_batches == [(54,)]
+    director = _ensure_director_context(project_root=store.root, chapter_number=52)
+    nearby = {row["number"]: row for row in director.nearby_outline}
+    assert nearby[51]["action"] == "林修辨认私印。"
+    assert nearby[52]["summary"] == "保管人交出第三本账册。"
+    assert nearby[53]["goal"] == "证人亲自指认保管人。"

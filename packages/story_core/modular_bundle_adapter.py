@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from packages.story_core.chapter_history import apply_chapter_history
+from packages.story_core.chapter_history import apply_chapter_history, prose_chapter_summary
 from packages.story_core.engine import ChapterBundle
 from packages.story_core.models import StoryState
 from packages.story_core.review.prose_checks import run_prose_checks, contextualize_rule_checks
@@ -212,32 +212,11 @@ def adapt_modular_bundle_to_legacy(
     if semantic_review:
         quality_report["candidate_semantic_review"] = dict(semantic_review)
     quality_report = contextualize_rule_checks(quality_report)
-    scene_results = [
-        str(beat.result or "").strip()
-        for beat in scene_beats
-        if str(beat.result or "").strip()
-    ]
-    summary_text = "；".join(scene_results) or str(
-        director_artifact.chapter_goal or ""
-    ).strip()
     next_outline = str(
         director_artifact.hook or director_artifact.ending_state or ""
     ).strip()
-    chapter_summary = {
-        "chapter_number": chapter_number,
-        "chapter_title": chapter_title,
-        "cadence": "measured",
-        "summary": summary_text,
-        "facts": scene_results,
-        "unresolved_threads": [next_outline] if next_outline else [],
-        "resolved_threads": [],
-        "next_focus": next_outline,
-        "primary_conflict": {
-            "summary": str(director_artifact.chapter_goal or "").strip()
-        },
-        "secondary_conflict": {},
-        "event_beat": {"turn": next_outline},
-    }
+    chapter_summary = prose_chapter_summary(chapter_number, chapter_title, modular_bundle.body, continuity_delta)
+    chapter_snapshot = getattr(modular_bundle, "canon_review_snapshot", {}) or {}
     updated_story_payload = apply_chapter_history(
         story.model_dump(mode="json"),
         chapter_summary,
@@ -274,7 +253,8 @@ def adapt_modular_bundle_to_legacy(
             "writer",
             "fact_extractor",
         ],
-        context_snapshot_id=f"modular-pipeline:chapter-{chapter_number}",
+        context_snapshot_id=chapter_snapshot.get("chapter_brief_id") or f"modular-pipeline:chapter-{chapter_number}",
+        chapter_brief_snapshot=chapter_snapshot,
         director_artifact=director_artifact.model_dump(mode="json"),
         continuity_delta=continuity_delta,
     )

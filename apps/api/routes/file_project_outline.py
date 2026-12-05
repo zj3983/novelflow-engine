@@ -8,6 +8,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from packages.story_core.file_project_store import FileProjectStore
+from packages.story_core.opening_build import execution, runtime
+from packages.story_core.product_presentation import problem
 from apps.api.services.ending_planning import ending_planning_jobs
 
 
@@ -113,7 +115,7 @@ def register_file_project_outline_routes(
     @router.get("/file-projects/{project_id}/outline")
     def get_file_project_outline(project_id: str) -> dict[str, Any]:
         try:
-            return store_for(project_id).project_outline()
+            return store_for(project_id).author_outline()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -123,7 +125,20 @@ def register_file_project_outline_routes(
         target_chapter: int,
     ) -> dict[str, Any]:
         try:
-            return store_for(project_id).volume_workflow_status(target_chapter)
+            store = store_for(project_id)
+            workflow = store.volume_workflow_status(target_chapter)
+            if runtime.enabled(store):
+                try:
+                    authority = execution.capture(store)
+                except ValueError as exc:
+                    workflow["opening"] = {"can_generate": False, "message": problem(exc)["message"]}
+                else:
+                    workflow["opening"] = {"can_generate": authority["chapter_number"] == target_chapter}
+            elif target_chapter == 1 and workflow["status"] == "volume_missing" and (
+                (store.opening_directions() or {}).get("selected_id")
+            ):
+                workflow["opening"] = {"can_generate": False, "message": "请先准备首卷规划。"}
+            return workflow
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -154,6 +169,20 @@ def register_file_project_outline_routes(
             )
         except Exception as exc:
             _raise_volume_workflow_write_error(exc, operation="volume_detail")
+
+    @router.post("/file-projects/{project_id}/outline/chapter-window")
+    def generate_file_project_chapter_window(
+        project_id: str,
+        payload: VolumeWorkflowGenerationRequest | None = None,
+    ) -> dict[str, Any]:
+        store = store_for(project_id)
+        assert_mutation_allowed(store)
+        try:
+            return store.generate_chapter_window(
+                planning_generator(), guidance=payload.guidance if payload else "",
+            )
+        except Exception as exc:
+            _raise_volume_workflow_write_error(exc, operation="chapter_window")
 
     @router.get("/file-projects/{project_id}/outline/extension-readiness")
     def get_file_project_outline_extension_readiness(

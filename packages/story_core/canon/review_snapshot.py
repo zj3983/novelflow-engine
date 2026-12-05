@@ -34,6 +34,7 @@ _ENTITY_INTRO_CHAPTER_KEYS = (
     "created_chapter",
 )
 _HISTORICAL_VOLATILE_KEYS = {
+    "feature_observations",
     "location",
     "previous_location",
     "last_moved_chapter",
@@ -62,22 +63,19 @@ def _read_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
 
 
-def _project_current_chapter(project_root: Path) -> int:
+def _project_state(project_root: Path) -> dict[str, Any]:
     candidates = (
         project_root / ".webnovel" / "state.json",
         project_root / ".story-system" / "state.json",
     )
-    values = [
-        _int_chapter(_read_json(path).get("current_chapter"))
-        for path in candidates
-    ]
-    return max((value for value in values if value is not None), default=0)
+    return max((_read_json(path) for path in candidates),
+               key=lambda state: (_int_chapter(state.get("current_chapter")) or 0, bool(state)))
 
 
 def _saved_chapter_state(project_root: Path, chapter_number: int) -> dict[str, Any]:
@@ -105,6 +103,9 @@ def _bounded_state(
     store: ContinuityStore,
 ) -> tuple[dict[str, Any], str, int | None]:
     if as_of_chapter <= 0:
+        baseline = _read_json(project_root / ".story-system" / "MASTER_SETTING.json").get("state")
+        if isinstance(baseline, dict) and _int_chapter(baseline.get("current_chapter")) == 0:
+            return baseline, "opening_state", 0
         return {}, "chapter_start", 0
 
     if as_of_chapter in set(store.get_stale_chapters()):
@@ -115,7 +116,8 @@ def _bounded_state(
         state = deepcopy(snapshot.state_after)
         state_chapter = _int_chapter(state.get("current_chapter"))
         if state_chapter in {None, as_of_chapter}:
-            return state, "continuity_snapshot", as_of_chapter
+            # The compact continuity snapshot omits indexes and some card fields.
+            return {**_saved_chapter_state(project_root, as_of_chapter), **state}, "continuity_snapshot", as_of_chapter
 
     saved = _saved_chapter_state(project_root, as_of_chapter)
     if saved:
@@ -131,11 +133,7 @@ def _normalize_fact(
     as_of_chapter: int,
 ) -> dict[str, Any] | None:
     if isinstance(item, dict):
-        chapter = _int_chapter(
-            item.get("chapter_number")
-            if "chapter_number" in item
-            else item.get("chapter")
-        )
+        chapter = _int_chapter(item.get("chapter_number", item.get("source_chapter", item.get("chapter"))))
         if chapter is not None and chapter > as_of_chapter:
             return None
         value = item.get("value")
@@ -299,6 +297,16 @@ def _project_character(card: Any) -> dict[str, Any] | None:
         "knowledge_boundary",
         "story_drive",
         "lifecycle_state",
+        "lifecycle",
+        "location",
+        "performance_profile",
+        "performance",
+        "personality_portrait",
+        "personality",
+        "speech_style",
+        "dialogue_examples",
+        "relationships",
+        "relationship_notes",
     )
     projected = {
         key: deepcopy(card[key])
@@ -473,6 +481,9 @@ def build_canon_review_snapshot(
     character_cards: Iterable[Any] = (),
     entity_cards: Iterable[Any] = (),
     world_rules: Iterable[Any] = (),
+    reading_query: str | None = None,
+    active_threads: Iterable[Any] = (),
+    reading_reference: str = "",
 ) -> dict[str, Any]:
     """Build the facts the consistency reviewer may treat as established.
 
@@ -489,7 +500,8 @@ def build_canon_review_snapshot(
     snapshots = store.list_snapshots()
     stale_chapters = set(store.get_stale_chapters())
     latest_snapshot = max((item.chapter_number for item in snapshots), default=0)
-    current_chapter = max(latest_snapshot, _project_current_chapter(root))
+    project_state = _project_state(root)
+    current_chapter = max(latest_snapshot, _int_chapter(project_state.get("current_chapter")) or 0)
     historical = current_chapter > as_of
 
     state, state_source, source_chapter = _bounded_state(
@@ -497,8 +509,12 @@ def build_canon_review_snapshot(
         as_of_chapter=as_of,
         store=store,
     )
-    bounded_available = bool(state) or as_of == 0
     unsafe_live_state = historical or state_source == "stale"
+    if not unsafe_live_state and _int_chapter(project_state.get("current_chapter")) == as_of:
+        if not state and as_of:
+            state_source, source_chapter = "confirmed_state", as_of
+        state = {**project_state, **state}
+    bounded_available = bool(state) or as_of == 0
 
     source_ref = (
         f"{state_source}:{source_chapter:04d}"
@@ -507,11 +523,16 @@ def build_canon_review_snapshot(
     )
 
     if state:
+        cards = state.get("characters") or []
+        if not unsafe_live_state:
+            by_name = {card["name"]: card for card in character_cards if isinstance(card, dict) and card.get("name")}
+            for card in cards:
+                if isinstance(card, dict) and card.get("name"):
+                    by_name[card["name"]] = {**by_name.get(card["name"], {}), **card}
+            cards = list(by_name.values())
         characters = [
             projected
-            for projected in (
-                _project_character(card) for card in (state.get("characters") or [])
-            )
+            for projected in (_project_character(card) for card in cards)
             if projected is not None
         ]
         facts = _state_continuity_facts(
@@ -646,7 +667,7 @@ def build_canon_review_snapshot(
             )
         )
 
-    return {
+    snapshot = {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "chapter_number": target,
         "as_of_chapter": as_of,
@@ -671,6 +692,17 @@ def build_canon_review_snapshot(
             "unsafe_live_state_omitted": bool(unsafe_live_state),
         },
     }
+    if reading_query is not None:
+        from packages.story_core.context.chapter_reading import prepare_chapter_reading
+        from packages.story_core.world_state import is_static_world_rule
+        # Older projects mixed labeled worldbuilding rules and chapter events in world_facts.
+        snapshot["world_rules"] = list(dict.fromkeys([
+            *snapshot["world_rules"], *(f["value"] for f in world_facts if is_static_world_rule(f["value"]))
+        ]))
+        if not snapshot["foreshadowing"] and not unsafe_live_state:
+            snapshot["foreshadowing"] = list(active_threads)
+        prepare_chapter_reading(root, snapshot, state, stale_chapters, reading_query, reading_reference)
+    return snapshot
 
 
 def select_review_entities(snapshot: dict[str, Any], reference_text: str) -> dict[str, Any]:

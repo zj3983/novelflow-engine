@@ -353,6 +353,18 @@ def test_rolling_validation_remains_compatible_without_chapter_sop() -> None:
     assert "chapter_sop" not in validated
 
 
+def test_older_contract_only_rolling_row_carries_story_into_director_fields() -> None:
+    adapted = rolling_chapter_to_outline_entry({"chapter_number": 8, **CHAPTER_CONTRACT})
+    payoff = CHAPTER_CONTRACT["payoff_contract"]
+    sop = CHAPTER_CONTRACT["chapter_sop"]
+    assert adapted["goal"] == payoff["need"]
+    assert adapted["obstacle"] == payoff["pressure"]
+    assert adapted["payoff"] == payoff["concrete_reward"]
+    assert adapted["turn"] == sop["turn"]
+    assert adapted["ending_hook"] == sop["ending_hook"]
+    assert rolling_chapter_to_outline_entry({"chapter_number": 8, "chapter_sop": {"turn": "待补充"}}) == {}
+
+
 def test_disabled_rolling_validation_drops_returned_contract_fields() -> None:
     payload = _valid_chapter_payload(148)
     payload["payoff_contract"] = {"need": "模型夹带的局部字段"}

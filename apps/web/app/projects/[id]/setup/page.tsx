@@ -86,7 +86,7 @@ export default function OpeningSetupPage() {
       .then((response) => {
         if (!isCurrentRequest(requestToken, requestProjectId)) return;
         setSetup(response);
-        if (response.selected_id) {
+        if (response.selected_id || response.next_path.endsWith("/build")) {
           setPhase("selected");
           router.replace(response.next_path);
           return;
@@ -179,6 +179,12 @@ export default function OpeningSetupPage() {
           <section className="ws-opening-brief" aria-labelledby="opening-brief-title">
             <h2 id="opening-brief-title">原始灵感</h2>
             <p>{setup.brief.idea}</p>
+            {project?.publication_platform || project?.reader_channel ? (
+              <p className="ws-card__hint">
+                <strong>{[project.publication_platform?.name, project.reader_channel?.name].filter(Boolean).join(" · ")}</strong>
+                {project.publication_platform ? ` · ${project.publication_platform.description}` : ""}
+              </p>
+            ) : null}
           </section>
         ) : null}
 

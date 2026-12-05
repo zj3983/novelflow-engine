@@ -1,6 +1,20 @@
 import { apiBase, fetchJson } from "./api-client";
 import type { SkillPackSummary, UninstallSkillPackResponse } from "./api";
 
+export type DefaultSkillSelection = { enabled_skill_module_ids: string[] };
+
+export function getDefaultSkillModules(): Promise<DefaultSkillSelection> {
+  return fetchJson(`${apiBase()}/skill-pack-defaults`, { method: "GET" });
+}
+
+export function saveDefaultSkillModules(moduleIds: string[]): Promise<DefaultSkillSelection> {
+  return fetchJson(`${apiBase()}/skill-pack-defaults`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled_skill_module_ids: moduleIds }),
+  });
+}
+
 export async function listSkillPacks(): Promise<SkillPackSummary[]> {
   return await fetchJson(`${apiBase()}/skill-packs`, { method: "GET" });
 }

@@ -128,10 +128,15 @@ def test_synopsis_generator_repairs_one_invalid_result_and_reports_the_problem()
         calls.append((args, kwargs))
         return next(responses)
 
-    result = SynopsisGenerator(post_json=fake_post).generate(_publishing_context(), _publishing_runtime())
+    context = _publishing_context().model_copy(update={"publication_platform_id": "jjwxc"})
+    result = SynopsisGenerator(post_json=fake_post).generate(context, _publishing_runtime())
 
     assert result.visual_hook == "血月下的亡魂渡船"
     assert len(calls) == 2
+    for args, _ in calls:
+        system_prompt = args[2]["messages"][0]["content"]
+        assert "晋江文学城" in system_prompt
+        assert "两个人很难让步的分歧" in system_prompt
     repair_context = json.loads(calls[1][0][2]["messages"][1]["content"])
     assert repair_context["invalid_payload"] == '{"tags": ["玄幻"], "body": "太短"}'
     assert repair_context["problem"]

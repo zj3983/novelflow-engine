@@ -22,12 +22,12 @@ Open <http://127.0.0.1:3000>. The API runs at <http://127.0.0.1:8000>. Use a new
 ## Click through the workflow
 
 1. Open **作品** and choose **新建小说**. Select a novel type, provide a title and premise, then create the project.
-2. On **开篇设定**, review and select an opening direction.
-3. Open **开书构建** from the project navigation. Choose **启用完整开局图**, then **继续构建** until the formal Opening Graph has published the initial three-chapter window.
-4. Choose **补齐首卷细纲任务**, then **继续构建** until the complete first-volume detail and execution handoff are published. Do not use the legacy Outline generation buttons for an Opening Graph project.
-5. Open **正文** and choose **生成下一章**. The job leaves a pending candidate; it does not write an accepted chapter.
+2. On **选择故事核心**, generate and adopt an opening direction. The workbench opens **准备故事**.
+3. Choose **开始准备故事**, then **生成规划** to prepare the book and volume outlines and the first chapter's plan.
+4. Choose **开始写作** as soon as the first chapter's plan is published.
+5. In **正文**, choose **生成第一章** or **生成下一章** to create a candidate for review.
 6. Read the full candidate and the recorded Canon/consistency review, then choose **确认提交** only when it is ready. A hard Canon blocker remains non-bypassable. Repeat generation and confirmation one chapter at a time through the confirmed volume boundary.
-7. At the confirmed volume boundary, follow the page's **开书构建** link. Choose **扩展下一卷细纲任务**, then **继续构建** until the new complete volume is published.
+7. Confirming the first chapter starts planning chapters 2–4 in the background. As soon as chapter 2's plan is ready you can write it while planning continues. The same process repeats when the published plans run out, stopping at the volume boundary. In **准备故事**, choose **补后续章纲** or **规划下一卷** to start a missing batch, or **重试规划** to resume a failed one.
 8. Return to **正文** and generate and review the next-volume candidates in sequence.
 
 ## Page acceptance evidence

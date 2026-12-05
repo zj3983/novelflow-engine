@@ -7,23 +7,23 @@ import pytest
 
 from packages.story_core.models import NovelProject
 from packages.story_core.opening_build import runtime, execution
-from tests.story_core.test_opening_build import opening_store, complete_opening, opening_payloads
+from tests.story_core.test_opening_build import opening_store, opening_payloads
 from tests.story_core.test_candidate_confirmation_transaction import _long_body
 
 
-def prepared_store(tmp_path, *, complete_volume=True):
-    store, graph, service = opening_store(tmp_path)
+def prepared_store(tmp_path, *, last_chapter=50, initial_chapters=3):
+    store, graph, service = opening_store(tmp_path, chapter_count=initial_chapters)
     payloads = opening_payloads()
     for number in range(1, 4):
         payloads[f"chapter_outline_{number}"]["chapter"].update(
             title=f"正式规划第{number}条线索",
             must_not_write=[f"禁止第{number}章提前公开最终证人"],
             payoff_contract={"need": "保住证据", "pressure": "封档逼近", "hidden_advantage": "旧账副本", "concrete_reward": f"取得第{number}份签名"})
-    payloads["book_outline"]["overall"].update(core_ending_chapter=50, extension_ceiling_chapter=50, planned_length=50)
+    payloads["book_outline"]["overall"].update(core_ending_chapter=last_chapter, extension_ceiling_chapter=last_chapter, planned_length=last_chapter)
     arc = payloads["volume_plan"]["arcs"][0]
-    arc["end_chapter"] = 50
+    arc["end_chapter"] = last_chapter
     node = deepcopy(arc["story_nodes"][0])
-    arc["story_nodes"] = [{**node, "start_chapter": start, "end_chapter": min(start + 14, 50)} for start in (1, 16, 31, 46)]
+    arc["story_nodes"] = [{**node, "start_chapter": start, "end_chapter": min(start + 14, last_chapter)} for start in range(1, last_chapter + 1, 15)]
     payloads["event_chains"]["event_chains"][0]["nodes"] = deepcopy(arc["story_nodes"])
     for task_id in graph.definition.ordered_task_ids:
         spec = graph.spec(task_id)
@@ -32,23 +32,6 @@ def prepared_store(tmp_path, *, complete_volume=True):
             if spec.kind == "deterministic" else payloads[task_id])
         result = service.commit_candidate(task_id, payload, requested_writes=spec.task.owns)
         assert result.artifact, result.validation
-    runtime.publish(store, graph, service, runtime.source_revision(store))
-    if not complete_volume:
-        return store
-    runtime.extend_first_volume(store, service.inspect_graph().graph_revision)
-    project = NovelProject.model_validate(store.project())
-    graph = runtime.graph_for(store, project)
-    service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
-    for number in range(4, runtime.settings(store)["chapter_count"] + 1):
-        payload = deepcopy(opening_payloads()["chapter_outline_3"])
-        payload["chapter"]["chapter_number"] = number
-        payload["chapter"]["title"] = f"线索的第{number}次推进"
-        task = f"chapter_outline_{number}"
-        result = service.commit_candidate(task, payload, requested_writes=graph.spec(task).task.owns)
-        assert result.artifact, result.validation
-    payload = runtime.deterministic_candidate(store, "outline_execution_contract", project, graph)
-    result = service.commit_candidate("outline_execution_contract", payload, expected_revision=1, source="deterministic")
-    assert result.artifact, result.validation
     runtime.publish(store, graph, service, runtime.source_revision(store))
     return store
 
@@ -67,18 +50,28 @@ class FakeEngine:
             quality_report={"ok": True}, context_snapshot_id=f"synthetic-context-{n}")
 
 
-def test_volume_extension_retains_accepted_artifacts_and_prose_gate(tmp_path):
-    store = prepared_store(tmp_path, complete_volume=False)
+def test_window_keeps_ready_chapters_and_pending_candidates_writable(tmp_path):
+    store = prepared_store(tmp_path)
     engine = FakeEngine()
-    with pytest.raises(ValueError, match="volume_detail_incomplete"):
-        store.generate_next_chapter(engine=engine, persist=False)
-    assert engine.calls == 0
+    candidate = store.generate_next_chapter(engine=engine, persist=False)["candidate"]
     old = store.build_graph_store().read_state()
     first = store.build_graph_store().read_artifact("chapter_outline_1")
     marker = store.build_graph_materialization()
-    runtime.extend_first_volume(store, old.graph_revision)
+    runtime.extend_chapter_window(store, old.graph_revision)
+    assert store.build_graph_store().read_state() == old
+    store.confirm_candidate(candidate["candidate_id"])
+    for _ in range(2):
+        candidate = store.generate_next_chapter(engine=engine, persist=False)["candidate"]
+        runtime.extend_chapter_window(store, old.graph_revision)
+        assert store.build_graph_store().read_state() == old
+        store.confirm_candidate(candidate["candidate_id"])
+    assert runtime.next_chapter_window(store) == {"start_chapter": 4, "end_chapter": 6, "next_volume": False}
+    with pytest.raises(ValueError, match="opening_volume_boundary_required"):
+        runtime.extend_chapter_window(store, old.graph_revision, next_volume_only=True)
+    runtime.extend_chapter_window(store, old.graph_revision)
     new = store.build_graph_store().read_state()
-    assert runtime.settings(store)["chapter_count"] == 50
+    assert runtime.settings(store)["chapter_count"] == 6
+    assert "chapter_outline_7" not in new.tasks
     assert store.build_graph_store().read_artifact("chapter_outline_1") == first
     assert new.tasks["chapter_outline_4"].status == "ready"
     assert new.tasks["outline_execution_contract"].status == "stale"
@@ -147,7 +140,7 @@ def test_confirmation_receipt_failure_rolls_back_prose_and_execution(tmp_path, m
 
 
 def test_opening_never_generates_directly_into_confirmed_prose(tmp_path):
-    store = prepared_store(tmp_path, complete_volume=False)
+    store = prepared_store(tmp_path)
     engine = FakeEngine()
     with pytest.raises(ValueError, match="opening_candidate_confirmation_required"):
         store.generate_next_chapter(engine=engine)
@@ -217,9 +210,9 @@ def test_materialized_handoff_reaches_actual_modular_pipeline(tmp_path, monkeypa
     store.snapshot_store.replace_json_transaction({path: stale})
     from packages.story_core.context.director_context import build_director_context
     from packages.story_core.agents.director.prompt import build_outline_execution_contract
-    # Reproduce the old canonical-first consumer independently of Opening binding.
+    expected = store.build_artifact("outline_execution_contract")["payload"]["outline_execution_contract"][chapter_number - 1]
     raw = build_director_context(project=store.root, chapter_number=chapter_number)
-    assert build_outline_execution_contract(raw).planned_hook == "旧规划钩子B"
+    assert build_outline_execution_contract(raw).planned_hook == ("旧规划钩子B" if override_source == "rolling" else expected["planned_hook"])
     class PreviousEngine(FakeEngine):
         def generate_next_chapter(self, story):
             bundle = super().generate_next_chapter(story)
@@ -229,7 +222,6 @@ def test_materialized_handoff_reaches_actual_modular_pipeline(tmp_path, monkeypa
     for _ in range(1, chapter_number):
         previous = store.generate_next_chapter(engine=PreviousEngine(), persist=False)["candidate"]
         store.confirm_candidate(previous["candidate_id"])
-    expected = store.build_artifact("outline_execution_contract")["payload"]["outline_execution_contract"][chapter_number - 1]
     assert expected["must_not_write"] and expected["payoff_contract"]
     calls = []
     class CharacterAgent(RuleBasedCharacterProposalProvider):

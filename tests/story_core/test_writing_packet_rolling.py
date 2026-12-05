@@ -256,14 +256,10 @@ def test_writing_packet_falls_back_to_legacy_outline_when_no_rolling_chapter(
     assert packet.get("next_chapter_outline_source") == "legacy"
 
 
-def test_writing_packet_legacy_outline_chapter_does_not_set_rolling_fill_present(
-    tmp_path: Path,
+@pytest.mark.parametrize(("goal", "status"), [("林修把两处裂纹逐一对照。", "legacy"), ("", "missing")])
+def test_writing_packet_recognizes_legacy_plot_but_not_a_title_alone(
+    tmp_path: Path, goal: str, status: str,
 ) -> None:
-    """A legacy-only chapter should not be reported as "present" in the
-    rolling-fill status. The frontend can still display the legacy
-    outline body, but the rolling_fill field should reflect that this
-    is NOT a rolling outline (status=legacy).
-    """
     store = _make_minimal_file_project(
         tmp_path / "novel",
         project={
@@ -280,7 +276,7 @@ def test_writing_packet_legacy_outline_chapter_does_not_set_rolling_fill_present
                 "schema_version": "project-outline/v1",
                 "overall": {"story": "x"},
                 "arcs": [],
-                "chapters": [{"chapter_number": 2, "title": "legacy 2"}],
+                "chapters": [{"chapter_number": 2, "title": "legacy 2", "goal": goal}],
             },
             ensure_ascii=False,
         ),
@@ -289,5 +285,5 @@ def test_writing_packet_legacy_outline_chapter_does_not_set_rolling_fill_present
     packet = store.writing_packet(chapter_number=2)
     rolling_fill = packet.get("rolling_fill")
     assert rolling_fill is not None
-    assert rolling_fill["status"] == "legacy"
-    assert rolling_fill["source"] == "legacy"
+    assert rolling_fill["status"] == status
+    assert rolling_fill["source"] == ("legacy" if goal else None)

@@ -182,6 +182,8 @@ def record_director_stage(
     )
     reads: list[dict[str, Any]] = []
     if context is not None:
+        if context.chapter_brief_id:
+            reads.append({"kind": "chapter-brief", "id": context.chapter_brief_id})
         if context.volume:
             reads.append({"kind": "volume", "id": str(context.volume.get("id") or "")})
         for entry in context.nearby_outline or []:
@@ -257,6 +259,8 @@ def record_writer_stage(
     reads: list[dict[str, Any]] = []
     if context is not None:
         if context.director_artifact:
+            if context.chapter_brief_id:
+                reads.append({"kind": "chapter-brief", "id": context.chapter_brief_id})
             reads.append(
                 {
                     "kind": "director-artifact",

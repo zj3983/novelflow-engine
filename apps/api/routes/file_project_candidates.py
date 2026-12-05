@@ -75,6 +75,7 @@ def _raise_candidate_error(exc: ValueError) -> None:
     if detail.startswith(
         (
             "chapter_frozen:",
+            "chapter_outline_required:",
             "next_volume_required:",
             "volume_detail_required:",
             "volume_detail_incomplete:",
@@ -91,6 +92,7 @@ def register_file_project_candidate_routes(
     assert_mutation_allowed: Callable[[FileProjectStore], None],
     project_payload: Callable[[FileProjectStore], dict[str, Any]],
     story_payload: Callable[[FileProjectStore], dict[str, Any]],
+    chapter_confirmed: Callable[[str, FileProjectStore], None],
 ) -> None:
     @router.get("/file-projects/{project_id}/candidates")
     def list_file_project_candidates(
@@ -158,6 +160,7 @@ def register_file_project_candidate_routes(
     ) -> dict[str, Any]:
         store = store_for(project_id)
         assert_mutation_allowed(store)
+        previous_chapter = int(store.persisted_state().get("current_chapter") or 0)
         try:
             confirmed = store.confirm_candidate(
                 candidate_id,
@@ -167,8 +170,11 @@ def register_file_project_candidate_routes(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             _raise_candidate_error(exc)
-        return {
+        response = {
             **confirmed,
             "project": project_payload(store),
             "story": story_payload(store),
         }
+        if int(store.persisted_state().get("current_chapter") or 0) > previous_chapter:
+            chapter_confirmed(project_id, store)
+        return response

@@ -9,6 +9,8 @@ $runRoot = Join-Path ([System.IO.Path]::GetTempPath()) "novelflow-live-api-e2e-$
 New-Item -ItemType Directory -Path $runRoot | Out-Null
 $tsconfigPath = Join-Path $PSScriptRoot "tsconfig.json"
 $originalTsconfigBytes = [System.IO.File]::ReadAllBytes($tsconfigPath)
+$nextEnvPath = Join-Path $PSScriptRoot "next-env.d.ts"
+$originalNextEnvBytes = [System.IO.File]::ReadAllBytes($nextEnvPath)
 
 $env:INTEGRATION_RUN_ROOT = $runRoot
 if (-not $env:INTEGRATION_API_PORT) { $env:INTEGRATION_API_PORT = "8187" }
@@ -28,6 +30,7 @@ finally {
   # Next.js adds the active distDir type folder to tsconfig.json. Keep that
   # per-run generated entry out of the shared worktree and PR diff.
   [System.IO.File]::WriteAllBytes($tsconfigPath, $originalTsconfigBytes)
+  [System.IO.File]::WriteAllBytes($nextEnvPath, $originalNextEnvBytes)
 }
 
 exit $exitCode

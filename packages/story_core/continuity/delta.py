@@ -13,6 +13,7 @@ malformed writer output cannot leak into canon, and the
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,6 +34,18 @@ class FactSource(BaseModel):
     chapter_number: int
     source_sentence: str
     confidence: float = 1.0
+
+    def quote_from(self, body: str) -> str:
+        """Return the literal passage, including line breaks omitted by older extractors."""
+        sentence = self.source_sentence.strip()
+        if sentence in body:
+            return sentence
+        offsets = [index for index, char in enumerate(body) if not char.isspace()]
+        needle = "".join(sentence.split())
+        start = "".join(body[i] for i in offsets).find(needle)
+        if start < 0 or not needle:
+            return ""
+        return body[offsets[start]:offsets[start + len(needle) - 1] + 1]
 
 
 class EntityAddition(FactSource):
@@ -158,6 +171,15 @@ class ContinuityDelta(BaseModel):
     timeline_advances: list[TimelineAdvance] = Field(default_factory=list)
     foreshadowing_changes: list[ForeshadowingChange] = Field(default_factory=list)
     reference_validation: list[dict[str, Any]] = Field(default_factory=list)
+
+    def sourced_changes(self) -> Iterator[tuple[str, FactSource]]:
+        """Yield review IDs and proposed mutations, excluding reference diagnostics."""
+        for field in type(self).model_fields:
+            values = getattr(self, field)
+            if isinstance(values, list):
+                for index, change in enumerate(values):
+                    if isinstance(change, FactSource):
+                        yield f"{field}:{index}", change
 
 
 __all__ = [
