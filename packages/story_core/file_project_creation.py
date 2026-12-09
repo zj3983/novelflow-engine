@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 from packages.story_core.file_project_store import FileProjectStore
 from packages.story_core.models import StoryState
 from packages.story_core.narrative_enhancements import (
@@ -32,9 +33,11 @@ KNOWN_NARRATIVE_ENHANCEMENT_IDS = frozenset(NARRATIVE_ENHANCEMENT_REQUIREMENTS)
 class FileProjectCreateSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    mode: Literal["blank", "inspiration"]
+    mode: Literal["blank", "inspiration", "trial"]
     title: str = Field(default="", max_length=120)
     novel_type_id: str
+    publication_platform_id: PublicationPlatformId | None = None
+    reader_channel_id: ReaderChannelId | None = None
     idea: str = Field(default="", max_length=1000)
     narrative_enhancement_ids: list[str] = Field(default_factory=list, max_length=8)
     target_words: int | None = Field(default=None, ge=1000, le=10000000)
@@ -71,7 +74,7 @@ class FileProjectCreateSpec(BaseModel):
         if not normalized_type_id:
             raise ValueError("invalid_novel_type")
         self.novel_type_id = normalized_type_id
-        if self.mode == "blank" and not self.title:
+        if self.mode in {"blank", "trial"} and not self.title:
             raise ValueError("title_required")
         if self.mode == "inspiration" and not self.idea:
             raise ValueError("idea_required")
@@ -153,7 +156,7 @@ def _project_payload(project_id: str, spec: FileProjectCreateSpec) -> dict[str, 
         "world_summary": "",
         "current_focus": "",
         "author_constraints": list(spec.author_constraints),
-        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words")
+        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words", "publication_platform_id", "reader_channel_id")
            if getattr(spec, key) is not None},
         "character_profiles": [],
         "relationship_graph": [],
@@ -193,7 +196,7 @@ def _opening_brief_payload(spec: FileProjectCreateSpec) -> dict[str, Any]:
         "novel_type_id": spec.novel_type_id,
         "idea": idea,
         "working_title": spec.title,
-        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words")
+        **{key: getattr(spec, key) for key in ("target_words", "target_chapter_words", "publication_platform_id", "reader_channel_id")
            if getattr(spec, key) is not None},
         **({"author_constraints": list(spec.author_constraints)} if spec.author_constraints else {}),
     }
@@ -361,7 +364,7 @@ def create_file_project(
 
     final_root = write_file_project_atomically(export_root, project_id, write)
     route_id = quote(f"file:{project_id}", safe="")
-    next_page = "setup"
+    next_page = "trial" if spec.mode == "trial" else "setup"
     return CreatedFileProject(
         project_id=project_id,
         root=final_root,

@@ -70,9 +70,11 @@ class FakeEngine:
 def test_volume_extension_retains_accepted_artifacts_and_prose_gate(tmp_path):
     store = prepared_store(tmp_path, complete_volume=False)
     engine = FakeEngine()
-    with pytest.raises(ValueError, match="volume_detail_incomplete"):
-        store.generate_next_chapter(engine=engine, persist=False)
-    assert engine.calls == 0
+    assert execution.writing_workflow(store, 1)["next_action"] == "generate_prose"
+    draft = store.generate_next_chapter(engine=engine, persist=False)["candidate"]
+    assert draft["status"] == "pending" and store.chapter_numbers() == []
+    store.discard_candidate(draft["candidate_id"])
+    assert engine.calls == 1
     old = store.build_graph_store().read_state()
     first = store.build_graph_store().read_artifact("chapter_outline_1")
     marker = store.build_graph_materialization()

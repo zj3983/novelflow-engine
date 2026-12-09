@@ -80,5 +80,12 @@ export function useChapterDetail({
     };
   }, [chapterNumber, fileStory, fileStoryId, hasStory, nonFileHistory, refreshVersion]);
 
-  return { chapter, loading, error };
+  function showConfirmedChapter(confirmed: ChapterBundle) {
+    requestSequence.current += 1;
+    setChapter(confirmed);
+    setError(null);
+    setLoading(false);
+  }
+
+  return { chapter, loading, error, showConfirmedChapter };
 }

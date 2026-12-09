@@ -17,6 +17,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Path as ApiPath, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from apps.api.character_files import sync_character_files
 from packages.story_core.book_dissection import diagnose_project_chapter, dissect_reference_text
 from packages.story_core.file_project_creation import FileProjectCreateSpec, create_file_project
 from packages.story_core.generation_progress import generation_progress
@@ -71,7 +72,8 @@ from apps.api.services.continuous_generation import (
     ContinuousGenerationJobStore,
     ContinuousGenerationRunner,
 )
-from apps.api.routes.file_project_candidates import register_file_project_candidate_routes
+from apps.api.routes.file_project_candidates import latest_pending_candidate, register_file_project_candidate_routes
+from packages.story_core.opening_build.execution import source_fingerprint
 from apps.api.routes.file_project_outline import register_file_project_outline_routes
 
 
@@ -1229,6 +1231,7 @@ def _file_generation_job_response(job: dict[str, object]) -> dict[str, object]:
         "status": str(job.get("status", "")),
         "progress": str(job.get("progress", "")),
         "chapter_number": job.get("chapter_number") if isinstance(job.get("chapter_number"), int) else None,
+        "candidate_id": job.get("candidate_id") or None,
         "error": str(job.get("error", "")),
         "steps": _normalise_file_generation_job_steps(job),
         "created_at": str(job.get("created_at", "")),
@@ -1581,12 +1584,15 @@ def _run_file_generation_job(
                     },
                 )
     else:
-        chapter_number = generated.get("chapter_number") if isinstance(generated, dict) else None
-        candidate = generated.get("candidate") if isinstance(generated, dict) else None
+        result = generated if isinstance(generated, dict) else {}
+        chapter_number = result.get("chapter_number")
+        candidate = result if review_candidate_id else result.get("candidate")
         candidate = candidate if isinstance(candidate, dict) else {}
         length_review = (candidate.get("quality_report") or {}).get("length_review") or {}
         if operation == "context_review":
             completion_message = "上下文审稿完成，正文未改动"
+        elif review_candidate_id:
+            completion_message = "候选稿检查完成，待作者处理"
         elif candidate and length_review.get("acceptance_pass") is False:
             completion_message = "字数未达标，候选稿已保留，请修订后提交"
         elif candidate:
@@ -1598,6 +1604,7 @@ def _run_file_generation_job(
             status="completed",
             progress=completion_message,
             chapter_number=chapter_number if isinstance(chapter_number, int) else None,
+            candidate_id=candidate.get("candidate_id"),
             error="",
         )
         with _file_generation_jobs_lock:
@@ -1667,6 +1674,43 @@ def _display_title(project: dict[str, Any], state: dict[str, Any], summary: dict
     return fallback
 
 
+def _writing_resume_payload(
+    store: FileProjectStore, project: dict[str, Any], current_chapter: int,
+) -> dict[str, Any] | None:
+    if (project.get("project_lifecycle") or "active") != "active" or project.get("status") == "completed":
+        return None
+    job = _load_file_generation_job(store)
+    if job and (job.get("candidate_only") or job.get("operation") == "candidate_review"):
+        if job.get("status") in {"queued", "running"} and job.get("executor_session") == _file_generation_session:
+            reviewing = job.get("operation") == "candidate_review"
+            resume = {
+                "kind": "reviewing" if reviewing else "generating",
+                "chapter_number": job.get("target_chapter") or current_chapter + 1,
+                "job_id": job["job_id"],
+            }
+            if reviewing:
+                resume["candidate_id"] = job["review_candidate_id"]
+            return resume
+    candidate = latest_pending_candidate(store, _public_project_id(store), current_chapter)
+    if candidate:
+        review_state = candidate["review_state"]
+        if review_state == "checked" and candidate["review_source"] != source_fingerprint(store):
+            review_state = "stale"
+        return {
+            "kind": "needs_review" if review_state in {"unchecked", "stale"} else "pending",
+            "chapter_number": candidate["chapter_number"],
+            "candidate_id": candidate["candidate_id"],
+        }
+    if job and job.get("candidate_only") and job.get("status") in {"queued", "running", "interrupted", "failed"}:
+        if job.get("target_chapter") == current_chapter + 1:
+            return {
+                "kind": "interrupted" if job.get("status") != "failed" else "failed",
+                "chapter_number": current_chapter + 1,
+                "job_id": job["job_id"],
+            }
+    return None
+
+
 def _project_payload(store: FileProjectStore) -> dict[str, Any]:
     project = store.project()
     state = store.persisted_state()
@@ -1714,6 +1758,7 @@ def _project_payload(store: FileProjectStore) -> dict[str, Any]:
             }
         ],
         "storage_source": "file",
+        "writing_resume": _writing_resume_payload(store, project, current_chapter),
         "publishing_assets": store.publishing_assets(),
         "continuation": public_continuation,
         "project_lifecycle": str(project.get("project_lifecycle") or "active"),
@@ -1900,6 +1945,7 @@ def _summary_payload(store: FileProjectStore) -> dict[str, Any]:
         "current_chapter": current_chapter,
         "source_path": str(store.root),
         "storage_source": "file",
+        "writing_resume": _writing_resume_payload(store, project, current_chapter),
         "project_lifecycle": str(project.get("project_lifecycle") or "active"),
         "archived_at": str(project.get("archived_at") or ""),
         "trashed_at": str(project.get("trashed_at") or ""),
@@ -1987,7 +2033,14 @@ def start_file_generation_job(
                 ValueError(f"chapter_outline_required:{next_chapter}")
             )
         try:
-            store.require_volume_detail_for_prose(next_chapter)
+            from packages.story_core.opening_build.execution import writing_workflow
+            workflow = writing_workflow(store, next_chapter)
+            if workflow.get("trial"):
+                candidate_only = True
+            if workflow["next_action"] == "prepare_opening":
+                raise ValueError(workflow["reason"])
+            if workflow["next_action"] != "generate_prose":
+                store.require_volume_detail_for_prose(next_chapter)
         except ValueError as exc:
             _raise_file_project_error(exc)
     elif (
@@ -2226,7 +2279,8 @@ def start_candidate_review_job(project_id: str, candidate_id: str, *, expected: 
         if _normal_generation_active_locked(store) or _continuous_generation_active_locked(store):
             raise HTTPException(409, "project_generation_in_progress")
         with project_update_lock(store.root):
-            candidate = _pending(store, candidate_id, expected, refresh_author_inputs=True)
+            candidate = _pending(store, candidate_id, expected, refresh_author_inputs=True,
+                                 allow_legacy_repair=guidance is None)
             if guidance is None:
                 candidate.review_binding = {**candidate.review_binding, "state": "unchecked"}
                 candidate.review_binding.pop("result", None)
@@ -2497,6 +2551,9 @@ def init_file_project_routes() -> APIRouter:
         assert_mutation_allowed=_assert_candidate_mutation_allowed,
         project_payload=_project_payload,
         story_payload=_story_payload,
+        overview_payload=_story_overview_payload,
+        chapter_payload=_file_chapter_payload,
+        start_review_job=start_candidate_review_job,
     )
 
     @router.post("/book-dissection/reference")
@@ -2511,6 +2568,11 @@ def init_file_project_routes() -> APIRouter:
         lifecycle: Literal["active", "archived", "trashed"] = "active",
     ) -> list[dict[str, Any]]:
         return [_summary_payload(store) for store in _stores(lifecycle=lifecycle)]
+
+    @router.get("/publication-platforms")
+    def list_publication_platforms():
+        from packages.story_core.publication_platforms import PUBLICATION_PLATFORMS
+        return [platform.option() for platform in PUBLICATION_PLATFORMS.values()]
 
     @router.post("/file-projects", status_code=201)
     def create_new_file_project(payload: FileProjectCreateSpec) -> dict[str, Any]:
@@ -3312,7 +3374,7 @@ def init_file_project_routes() -> APIRouter:
             opening_config.get("execution") and not opening_config.get("pending_extension")
             and materialization_status == "in_use"
             and confirmed_through == opening_config.get("chapter_count")
-            and any(arc.get("start_chapter") == confirmed_through + 1 for arc in published_outline.get("arcs", []))
+            and any(arc["start_chapter"] <= confirmed_through + 1 <= arc["end_chapter"] for arc in published_outline.get("arcs", []))
         )
         return {
             "schema_version": "build-workbench/v1",
@@ -4514,6 +4576,12 @@ def init_file_project_routes() -> APIRouter:
     def get_file_project_characters(project_id: str) -> list[dict[str, Any]]:
         store = _store_for(project_id)
         return [item for item in store.state().get("characters", []) if isinstance(item, dict)]
+
+    @router.post("/file-projects/{project_id}/character-files/sync")
+    def sync_file_project_character_files(project_id: str) -> dict[str, Any]:
+        store = _store_for(project_id)
+        with project_update_lock(store.root):
+            return sync_character_files(store)
 
     @router.put("/file-projects/{project_id}/characters/{character_name}")
     def update_file_project_character(project_id: str, character_name: str, payload: dict[str, Any]) -> dict[str, Any]:

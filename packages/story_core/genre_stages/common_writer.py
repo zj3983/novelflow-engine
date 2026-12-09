@@ -22,6 +22,7 @@ from packages.story_core.novel_type_catalog import (
 )
 from packages.story_core.novel_type_ids import canonical_novel_type_id
 from packages.story_core.skill_packs import skill_pack_prompt_context
+from packages.story_core.slang_research import SLANG_PACK
 from packages.story_core.writing_taskbook import ensure_writing_taskbook, writer_facing_text
 from packages.story_core.book_style import render_book_writing_preferences
 from packages.story_core.world_blueprint_context import flatten_selected_rules
@@ -223,6 +224,8 @@ def resolve_writer_skill_context(
             ):
                 continue
             instructions = _writer_safe_skill_instructions(module.get("instructions", "")).strip()
+            if pack.get("skill_id") == SLANG_PACK and module.get("module_id") == "slang":
+                instructions = "联网融梗资料是备选。只在人物此刻说得出口、接得住对话的场景使用，本章可以完全不用梗。"
             if instructions:
                 modules.append(
                     {

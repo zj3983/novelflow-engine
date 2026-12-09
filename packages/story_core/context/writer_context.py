@@ -27,6 +27,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 from packages.story_core.book_style import book_writing_preferences
 from packages.story_core.skill_packs import (
     resolve_enabled_skill_ids,
@@ -118,6 +119,8 @@ class WriterContext(BaseModel):
     # one).
     project_title: str = ""
     genre: str = ""
+    publication_platform_id: PublicationPlatformId | None = None
+    reader_channel_id: ReaderChannelId | None = None
     writing_style: str = ""
     writing_guidance: str = ""
     writing_reference: str = ""
@@ -259,6 +262,8 @@ def build_writer_context(
         director_artifact=director_artifact,
         project_title=project_title,
         genre=genre,
+        publication_platform_id=project_payload.get("publication_platform_id"),
+        reader_channel_id=project_payload.get("reader_channel_id"),
         **book_writing_preferences(project_payload, state_payload),
         previous_tail=previous_tail,
         continuity_facts=continuity_facts,

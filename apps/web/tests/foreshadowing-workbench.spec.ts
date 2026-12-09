@@ -402,6 +402,11 @@ test("角色卡支持按分类状态和叙事功能筛选，并保存可编辑�
   ];
   const savedBodies: Record<string, Record<string, unknown>> = {};
   await mockWorkspace(page, taxonomyCharacters);
+  let syncCalls = 0;
+  await page.route("**/character-files/sync", (route) => {
+    syncCalls += 1;
+    return fulfill(route, { directory: "设定集/人物卡", count: taxonomyCharacters.length, preserved: [] });
+  });
   await page.route(`**/file-projects/${ENCODED_PROJECT_ID}/characters/**`, async (route) => {
     if (route.request().method() !== "PUT") return route.continue();
     const characterName = decodeURIComponent(new URL(route.request().url()).pathname.split("/").pop() ?? "");
@@ -434,6 +439,8 @@ test("角色卡支持按分类状态和叙事功能筛选，并保存可编辑�
   await expect(cards.first().getByRole("heading", { name: "周满", exact: true })).toBeVisible();
   await page.getByLabel("叙事功能筛选").selectOption("all");
 
+  const folders = page.getByRole("navigation", { name: "人物卡文件夹" });
+  await folders.getByRole("link", { name: /主角/ }).click();
   await protagonistCard.getByRole("button", { name: "编辑", exact: true }).click();
   await protagonistCard.getByLabel("重要级别").selectOption("major");
   await protagonistCard.getByLabel("叙事功能").selectOption("ally");
@@ -452,6 +459,9 @@ test("角色卡支持按分类状态和叙事功能筛选，并保存可编辑�
   expect(savedBodies["林照"]).not.toHaveProperty("profile_status");
   expect(savedBodies["林照"]).not.toHaveProperty("profile_completeness");
   await expect(protagonistCard.getByText("重要角色 · 盟友", { exact: true })).toBeVisible();
+  await expect(folders.getByRole("link", { name: /重要配角/ })).toHaveAttribute("aria-current", "page");
+  await expect.poll(() => syncCalls).toBe(1);
+  await folders.getByRole("link", { name: /全部人物/ }).click();
 
   const stageCard = cards.filter({ has: page.getByRole("heading", { name: "赵衡", exact: true }) });
   await stageCard.getByRole("button", { name: "编辑", exact: true }).click();

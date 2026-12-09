@@ -11,14 +11,11 @@ import {
   uninstallSkillPack,
   updateProject,
   uploadSkillPackZip,
+  type SkillPackModuleSummary,
   type SkillPackSummary,
 } from "../../../../lib/api";
-
+import { describeSkillModule, skillCategories, skillPackName, skillUsage } from "../../../../lib/skill-catalog";
 import { userFacingErrorMessage } from "../../../../lib/user-facing-error";
-
-function moduleLabel(pack: SkillPackSummary): string {
-  return `${(pack.module_count || 0) + 1} 个可控模块`;
-}
 
 const ROOT_MODULE_ID = "root";
 
@@ -30,35 +27,25 @@ function moduleIdsForPack(pack: SkillPackSummary): string[] {
   return [ROOT_MODULE_ID, ...pack.modules.map((module) => module.module_id)];
 }
 
-const purposeLabels: Record<string, string> = {
-  writer: "正文写作",
-  reviewer: "审稿检查",
-  dialogue: "对话质量",
-  style: "语言风格",
-  genre: "题材规则",
-  continuity: "连续性",
-  workflow: "流程规划",
-  text: "长文本处理",
-  general: "通用",
-};
-
-function readablePurpose(purpose: string): string {
-  return purposeLabels[purpose] ?? purpose;
-}
-
-function moduleIntro(module: SkillPackSummary["modules"][number]): string {
-  return module.description || module.summary || "这个子 skill 没有写简介，只会按文件内容进入对应的写作模块。";
-}
-
-function moduleUsage(module: SkillPackSummary["modules"][number]): string {
-  const purposes = module.purposes?.length ? module.purposes : ["general"];
-  return purposes.map(readablePurpose).join(" / ");
+function SkillToggle({ name, checked, disabled, onChange }: {
+  name: string;
+  checked: boolean;
+  disabled: boolean;
+  onChange: () => void;
+}) {
+  return (
+    <label className="ws-skill-toggle">
+      <input type="checkbox" aria-label={`启用${name}`} checked={checked} disabled={disabled} onChange={onChange} />
+      <span>{checked ? "已启用" : "未启用"}</span>
+    </label>
+  );
 }
 
 export default function ProjectSkillsPage() {
   const { project, error, encodedProjectId, projectId, refresh } = useProjectWorkspace();
   const [packs, setPacks] = useState<SkillPackSummary[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [categoryId, setCategoryId] = useState<string>(skillCategories[0].id);
   const [message, setMessage] = useState("");
   const [sourcePath, setSourcePath] = useState("");
   const [saving, setSaving] = useState(false);
@@ -72,20 +59,11 @@ export default function ProjectSkillsPage() {
     [project?.enabled_skill_module_ids],
   );
 
-  async function reload() {
-    setLoading(true);
-    setMessage("");
-    try {
-      setPacks(await listSkillPacks());
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }
-
   useEffect(() => {
-    void reload();
+    void listSkillPacks()
+      .then(setPacks)
+      .catch((err) => setMessage(userFacingErrorMessage(err instanceof Error ? err.message : String(err))))
+      .finally(() => setLoading(false));
   }, []);
 
   async function saveSelection(nextPackIds: string[], nextModuleIds: string[]) {
@@ -98,7 +76,7 @@ export default function ProjectSkillsPage() {
         enabled_skill_module_ids: nextModuleIds,
       });
       await refresh();
-      setMessage("已保存模块选择。下一次写作包和提示词预览只会读取已打开的模块。");
+      setMessage("已保存当前作品的技能设置。");
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -151,9 +129,9 @@ export default function ProjectSkillsPage() {
     setMessage("");
     try {
       const pack = await importSkillPackFromPath(value);
-      setMessage(`已导入：${pack.name}。当前项目未启用，需要时再打开开关。`);
       setSourcePath("");
-      await reload();
+      setPacks(await listSkillPacks());
+      setMessage(`已导入《${skillPackName(pack)}》。需要使用的技能可在当前作品中开启。`);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -167,8 +145,8 @@ export default function ProjectSkillsPage() {
     setMessage("");
     try {
       const pack = await uploadSkillPackZip(file);
-      setMessage(`已上传：${pack.name}。当前项目未启用，需要时再打开开关。`);
-      await reload();
+      setPacks(await listSkillPacks());
+      setMessage(`已导入《${skillPackName(pack)}》。需要使用的技能可在当前作品中开启。`);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -178,15 +156,16 @@ export default function ProjectSkillsPage() {
 
   async function uninstallPack(pack: SkillPackSummary) {
     const confirmed = window.confirm(
-      `确定卸载“${pack.name}”吗？它会从全局技能库删除，并从所有项目的启用列表移除，但不会删除正文、大纲或角色卡。`,
+      `确定卸载“${skillPackName(pack)}”吗？它会从技能库删除，并从所有作品的启用列表移除。`,
     );
     if (!confirmed) return;
     setUninstallingSkillId(pack.skill_id);
     setMessage("");
     try {
       const result = await uninstallSkillPack(pack.skill_id);
-      await Promise.all([reload(), refresh()]);
-      setMessage(`已卸载：${pack.name}，清理了 ${result.affected_project_count} 个项目的启用记录。`);
+      const [installedPacks] = await Promise.all([listSkillPacks(), refresh()]);
+      setPacks(installedPacks);
+      setMessage(`已卸载《${skillPackName(pack)}》，已更新 ${result.affected_project_count} 个作品的启用记录。`);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -194,18 +173,20 @@ export default function ProjectSkillsPage() {
     }
   }
 
-  async function uninstallModule(pack: SkillPackSummary, module: SkillPackSummary["modules"][number]) {
+  async function uninstallModule(pack: SkillPackSummary, module: SkillPackModuleSummary) {
     const key = moduleKey(pack.skill_id, module.module_id);
+    const { title } = describeSkillModule(module);
     const confirmed = window.confirm(
-      `确定卸载“${module.title || module.module_id}”吗？只会删除这个子 skill，其他模块和正文不会受到影响。`,
+      `确定卸载“${title}”吗？该项会从技能库和所有作品的启用列表移除。`,
     );
     if (!confirmed) return;
     setUninstallingModuleKey(key);
     setMessage("");
     try {
       const result = await uninstallSkillModule(pack.skill_id, module.module_id);
-      await Promise.all([reload(), refresh()]);
-      setMessage(`已卸载子 skill：${module.title || module.module_id}，清理了 ${result.affected_project_count} 个项目的启用记录。`);
+      const [installedPacks] = await Promise.all([listSkillPacks(), refresh()]);
+      setPacks(installedPacks);
+      setMessage(`已卸载“${title}”，已更新 ${result.affected_project_count} 个作品的启用记录。`);
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -213,15 +194,29 @@ export default function ProjectSkillsPage() {
     }
   }
 
+  const catalog = packs.flatMap((pack) =>
+    pack.modules.map((module) => ({ pack, module, ...describeSkillModule(module) })),
+  );
+  const categories = skillCategories.map((category) => ({
+    ...category,
+    skills: catalog.filter((skill) => skill.category === category.id),
+  })).filter((category) => category.skills.length > 0);
+  const currentCategory = categories.find((category) => category.id === categoryId) ?? categories[0];
+  const enabledCount = packs.reduce(
+    (count, pack) => count + moduleIdsForPack(pack).filter((moduleId) => isModuleSelected(pack, moduleId)).length,
+    0,
+  );
+  const busy = loading || saving || uninstallingSkillId !== null || uninstallingModuleKey !== null;
+
   return (
-    <div className="ws-page">
+    <div className="ws-page ws-page--skills">
       <PageHeader
         crumbs={[
           { label: "我的作品", href: "/projects" },
           { label: project?.title || "作品", href: `/projects/${encodedProjectId}` },
         ]}
-        title="Skill 包"
-        subtitle="把写作能力拆成可启用的模块。每个子 skill 都会说明用途，写作时再按需要抽取，不把所有内容塞进同一个提示词。"
+        title="创作技能"
+        subtitle="按创作任务选择技能。启用的模块会在适用的提示词中引用，设置仅作用于当前作品。"
       />
 
       {error ? (
@@ -230,140 +225,138 @@ export default function ProjectSkillsPage() {
         </div>
       ) : null}
 
-      <section className="ws-card">
-        <div className="ws-section-head">
-          <div>
-            <p className="ws-card__title">导入 Skill 包</p>
-            <p className="ws-card__hint">支持根目录包含 SKILL.md 的本地路径，或上传 zip。系统只读取 Markdown 和模板，不执行包内脚本。</p>
+      <details className="ws-skill-library">
+        <summary>
+          <strong>管理技能库</strong>
+          <span>{packs.length} 个技能包</span>
+        </summary>
+        <div className="ws-skill-library__content">
+          <div className="ws-skill-library__import">
+            <div>
+              <label htmlFor="skill-import-path">包含 SKILL.md 的本地目录</label>
+              <div className="ws-form-row">
+                <input
+                  id="skill-import-path"
+                  className="ws-input"
+                  value={sourcePath}
+                  disabled={busy}
+                  onChange={(event) => setSourcePath(event.target.value)}
+                  placeholder="例如 D:\\skills\\openwrite"
+                />
+                <button className="ws-btn" type="button" disabled={busy || !sourcePath.trim()} onClick={() => void importPath()}>
+                  导入路径
+                </button>
+              </div>
+            </div>
+            <label>
+              上传 ZIP 包
+              <input
+                className="ws-input"
+                type="file"
+                accept=".zip,application/zip"
+                disabled={busy}
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0] ?? null;
+                  event.currentTarget.value = "";
+                  void uploadZip(file);
+                }}
+              />
+            </label>
           </div>
-          <span className="ws-toolbar__meta">{loading ? "处理中" : `${packs.length} 个包`}</span>
-        </div>
-        <div className="ws-form-row">
-          <input
-            className="ws-input"
-            value={sourcePath}
-            onChange={(event) => setSourcePath(event.target.value)}
-            placeholder="例如 C:\\Users\\...\\Openwrite_skill"
-          />
-          <button className="ws-btn" type="button" disabled={loading || !sourcePath.trim()} onClick={() => void importPath()}>
-            导入路径
-          </button>
-        </div>
-        <label className="ws-character-mini">
-          <strong>上传 zip</strong>
-          <input
-            className="ws-input"
-            type="file"
-            accept=".zip,application/zip"
-            disabled={loading}
-            onChange={(event) => void uploadZip(event.target.files?.[0] ?? null)}
-          />
-        </label>
-        {message ? <p className="ws-card__hint">{message}</p> : null}
-      </section>
-
-      <section className="ws-prompt-section">
-        <div className="ws-section-head">
-          <div>
-            <p className="ws-card__title">当前项目启用</p>
-            <p className="ws-card__hint">每个包和子 skill 分开控制。只有打开的模块才会进入写作包和提示词。</p>
-          </div>
-          <span className="ws-toolbar__meta">
-            {legacyModuleMode
-              ? `${project?.enabled_skill_ids?.length ?? 0} 个旧包配置`
-              : `${project?.enabled_skill_module_ids?.length ?? 0} 个模块启用`}
-          </span>
-        </div>
-        {packs.length ? (
-          <div className="ws-skill-pack-list">
-            {packs.map((pack) => {
-              const active = enabled.has(pack.skill_id);
-              return (
-                <article key={pack.skill_id} className="ws-card ws-skill-pack">
-                  <div className="ws-section-head">
-                    <div>
-                      <p className="ws-card__title">{pack.name}</p>
-                      <p className="ws-card__hint">
-                        {pack.skill_id} · v{pack.version} · {moduleLabel(pack)}
-                      </p>
-                    </div>
-                    <div className="ws-form-row">
-                      <span className="ws-toolbar__meta">{active ? "有模块启用" : "未启用"}</span>
-                      <button
-                        className="ws-btn ws-btn--danger ws-btn--sm"
-                        type="button"
-                        disabled={loading || saving || Boolean(uninstallingSkillId)}
-                        onClick={() => void uninstallPack(pack)}
-                      >
-                        {uninstallingSkillId === pack.skill_id ? "卸载中" : "卸载"}
+          <p className="ws-skill-library__note">技能包入口用于引用包的总说明。这里的卸载会影响所有作品。</p>
+          {packs.map((pack) => {
+            const name = skillPackName(pack);
+            return (
+              <details className="ws-skill-library__pack" key={pack.skill_id}>
+                <summary>
+                  <strong>{name}</strong>
+                  <span>v{pack.version} · {pack.modules.length} 个子技能</span>
+                </summary>
+                <div className="ws-skill-library__pack-content">
+                  {pack.description ? <p>{pack.description}</p> : null}
+                  <div className="ws-skill-library__row">
+                    <strong>技能包入口</strong>
+                    <div className="ws-skill-library__actions">
+                      <SkillToggle name={`${name}包入口`} checked={isModuleSelected(pack, ROOT_MODULE_ID)} disabled={!project || busy} onChange={() => void toggleModule(pack, ROOT_MODULE_ID)} />
+                      <button className="ws-btn ws-btn--danger ws-btn--sm" type="button" disabled={busy} onClick={() => void uninstallPack(pack)}>
+                        {uninstallingSkillId === pack.skill_id ? "卸载中" : "卸载整包"}
                       </button>
                     </div>
                   </div>
-                  {pack.description ? <p className="ws-skill-pack__desc">{pack.description}</p> : null}
-                  <div className="ws-skill-module-list">
-                    <div className="ws-skill-module">
-                      <div className="ws-skill-module__head">
-                        <div>
-                          <p className="ws-skill-module__title">根 Skill（SKILL.md）</p>
-                          <p className="ws-card__hint">root</p>
-                        </div>
-                        <label className="ws-toggle">
-                          <input
-                            type="checkbox"
-                            checked={isModuleSelected(pack, ROOT_MODULE_ID)}
-                            disabled={saving || Boolean(uninstallingSkillId)}
-                            onChange={() => void toggleModule(pack, ROOT_MODULE_ID)}
-                          />
-                          <span>{isModuleSelected(pack, ROOT_MODULE_ID) ? "已启用" : "未启用"}</span>
-                        </label>
+                  {pack.modules.map((module) => {
+                    const skill = describeSkillModule(module);
+                    return (
+                      <div className="ws-skill-library__row" key={module.module_id}>
+                        <details className="ws-skill-library__module">
+                          <summary>{skill.title}</summary>
+                          <p className="ws-toolbar__meta">{module.module_id}</p>
+                          <p>{module.description || skill.description}</p>
+                          {module.summary && module.summary !== module.description ? <p>{module.summary}</p> : null}
+                        </details>
+                        <button
+                          className="ws-btn ws-btn--danger ws-btn--sm"
+                          type="button"
+                          disabled={busy}
+                          aria-label={`卸载${skill.title}`}
+                          onClick={() => void uninstallModule(pack, module)}
+                        >
+                          {uninstallingModuleKey === moduleKey(pack.skill_id, module.module_id) ? "卸载中" : "卸载"}
+                        </button>
                       </div>
-                      <p className="ws-skill-module__intro">包的总入口说明。关闭后不会读取根 SKILL.md。</p>
-                    </div>
-                    {pack.modules.map((module) => (
-                      <div key={module.module_id} className="ws-skill-module">
-                        <div className="ws-skill-module__head">
-                          <div>
-                            <p className="ws-skill-module__title">{module.title || module.module_id}</p>
-                            <p className="ws-card__hint">{module.module_id}</p>
-                          </div>
-                          <label className="ws-toggle">
-                            <input
-                              type="checkbox"
-                              checked={isModuleSelected(pack, module.module_id)}
-                              disabled={saving || Boolean(uninstallingSkillId)}
-                              onChange={() => void toggleModule(pack, module.module_id)}
-                            />
-                            <span>{isModuleSelected(pack, module.module_id) ? "已启用" : "未启用"}</span>
-                          </label>
-                          <button
-                            className="ws-btn ws-btn--danger ws-btn--sm"
-                            type="button"
-                            disabled={
-                              loading || saving || Boolean(uninstallingSkillId) || Boolean(uninstallingModuleKey)
-                            }
-                            onClick={() => void uninstallModule(pack, module)}
-                          >
-                            {uninstallingModuleKey === moduleKey(pack.skill_id, module.module_id) ? "卸载中" : "卸载"}
-                          </button>
-                        </div>
-                        <p className="ws-skill-module__usage">用途：{moduleUsage(module)}</p>
-                        <p className="ws-skill-module__intro">{moduleIntro(module)}</p>
-                        {module.summary && module.summary !== module.description ? (
-                          <p className="ws-skill-module__summary">{module.summary}</p>
-                        ) : null}
-                      </div>
-                    ))}
+                    );
+                  })}
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      </details>
+
+      {message ? <p className="ws-skills-status" role="status">{message}</p> : null}
+
+      {currentCategory ? (
+        <div className="ws-skill-catalog">
+          <nav className="ws-skill-categories" aria-label="技能分类">
+            <div className="ws-skill-categories__head">
+              <strong>按用途</strong>
+              <span>{enabledCount} 个模块启用</span>
+            </div>
+            {categories.map((category) => (
+              <button key={category.id} type="button" aria-pressed={currentCategory.id === category.id} onClick={() => setCategoryId(category.id)}>
+                <span>{category.title}</span>
+                <span>{category.skills.length}</span>
+              </button>
+            ))}
+          </nav>
+          <section className="ws-skill-results" aria-labelledby="skill-category-heading">
+            <header className="ws-skill-results__head">
+              <h2 id="skill-category-heading">{currentCategory.title}</h2>
+              <p>{currentCategory.description}</p>
+            </header>
+            <div className="ws-skill-results__list">
+              {currentCategory.skills.map(({ pack, module, title, description }) => (
+                <article className="ws-skill-module" key={moduleKey(pack.skill_id, module.module_id)}>
+                  <div>
+                    <h3>{title}</h3>
+                    <p>{description}</p>
+                    <small>{skillPackName(pack)} · {skillUsage(module)}</small>
                   </div>
+                  <SkillToggle name={title} checked={isModuleSelected(pack, module.module_id)} disabled={!project || busy} onChange={() => void toggleModule(pack, module.module_id)} />
                 </article>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="ws-empty">
-            <p className="ws-empty__title">{loading ? "正在读取 skill 包" : "还没有导入 skill 包"}</p>
-          </div>
-        )}
-      </section>
+              ))}
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div className="ws-empty">
+          <p className="ws-empty__title">
+            {loading ? "正在读取技能库" : packs.length ? "已安装的技能包提供包入口" : "技能库还没有安装内容"}
+          </p>
+          {!loading ? (
+            <p className="ws-empty__hint">{packs.length ? "在管理技能库中开启包入口。" : "在管理技能库中导入一个技能包。"}</p>
+          ) : null}
+        </div>
+      )}
     </div>
   );
 }

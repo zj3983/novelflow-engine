@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 from packages.story_core.chapter_read_model import (
@@ -14,6 +15,7 @@ from packages.story_core.generation_quality import (
     chapter_outline_title as _chapter_outline_title,
 )
 from packages.story_core.outline_rolling_store import RollingOutlineStore
+from packages.story_core.persistence.chapter_store import normalize_markdown_body
 from packages.story_core.persistence.project_locking import (
     with_project_update_lock as _with_project_update_lock,
 )
@@ -129,8 +131,7 @@ class ChapterPersistenceWorkflowMixin:
 
         synced_state = self._sync_after_chapter(chapter, updated_story)
         self._remove_chapter_markdowns(chapter_number)
-        self._write_text(paths["markdown"], body)
-        chapter = self._separate_chapter_body_to_markdown(chapter, paths)
+        chapter = self._write_chapter_markdown(chapter, paths, body)
         self._write_json(paths["json"], chapter)
         self._write_json(paths["review"], review)
         synced_state["current_chapter"] = max(int(synced_state.get("current_chapter") or 0), current_chapter)
@@ -181,6 +182,11 @@ class ChapterPersistenceWorkflowMixin:
                 snapshot["foreshadowing"] = deepcopy(ledger)
                 payloads[path] = saved_chapter
 
+    def _write_chapter_markdown(self, chapter: dict[str, Any], paths: dict[str, Path], body: str) -> dict[str, Any]:
+        body = normalize_markdown_body(body)
+        self._write_text(paths["markdown"], body)
+        return self._separate_chapter_body_to_markdown({**chapter, "body": body}, paths)
+
     def _persist_historical_transaction(
         self,
         chapter: dict[str, Any],
@@ -207,11 +213,10 @@ class ChapterPersistenceWorkflowMixin:
             [self.story_system_dir / "commits"],
         )
         try:
-            payloads[paths["json"]] = chapter
+            self._remove_chapter_markdowns(chapter_number)
+            payloads[paths["json"]] = self._write_chapter_markdown(chapter, paths, body)
             payloads[paths["review"]] = review
             self._replace_json_transaction(payloads)
-            self._remove_chapter_markdowns(chapter_number)
-            self._write_text(paths["markdown"], body)
             commit = self.commit(
                 message=commit_message or f"{operation} chapter {chapter_number}",
                 operation=operation,
@@ -231,10 +236,12 @@ class ChapterPersistenceWorkflowMixin:
         *,
         operation: str,
         fallback_title: str = "",
+        confirmed_title: str | None = None,
     ) -> str:
         """Return the title owned by chapter detail, not by the writer.
 
-        A rewrite preserves the existing formal title. New chapters prefer
+        An author-confirmed rewrite can rename the chapter. Other rewrites
+        preserve the existing formal title. New chapters prefer
         the rolling detail and fall back to the compatible base outline.
         """
         from packages.story_core.opening_build import runtime, execution
@@ -246,6 +253,9 @@ class ChapterPersistenceWorkflowMixin:
             return title
 
         if operation == "regenerate":
+            accepted = _usable_chapter_title(confirmed_title, chapter_number)
+            if accepted:
+                return accepted
             formal = self._read_json(
                 self.story_system_dir / "chapters" / f"{chapter_number:04d}.json",
                 {},
@@ -288,6 +298,7 @@ class ChapterPersistenceWorkflowMixin:
         operation: str = "generate",
         commit_message: str | None = None,
         accept_quality_warnings: bool = False,
+        confirmed_title: str | None = None,
     ) -> dict[str, Any]:
         chapter = self._bundle_to_dict(bundle)
         chapter_number = int(chapter.get("chapter_number") or 0)
@@ -299,6 +310,7 @@ class ChapterPersistenceWorkflowMixin:
                 chapter_number,
                 operation=operation,
                 fallback_title=raw_title,
+                confirmed_title=confirmed_title,
             )
         title = _normalize_chapter_title(raw_title, chapter_number)
         chapter["chapter_title"] = title
@@ -504,8 +516,7 @@ class ChapterPersistenceWorkflowMixin:
 
         paths = self._chapter_paths(chapter_number, title)
         self._remove_chapter_markdowns(chapter_number)
-        self._write_text(paths["markdown"], body)
-        chapter = self._separate_chapter_body_to_markdown(chapter, paths)
+        chapter = self._write_chapter_markdown(chapter, paths, body)
         self._write_json(paths["json"], chapter)
         self._write_json(paths["review"], review)
         commit = self.commit(
@@ -628,8 +639,7 @@ class ChapterPersistenceWorkflowMixin:
             self._sync_after_chapter(chapter, updated_story)
             paths = self._chapter_paths(chapter_number, next_title)
             self._remove_chapter_markdowns(chapter_number)
-            self._write_text(paths["markdown"], body)
-            chapter = self._separate_chapter_body_to_markdown(chapter, paths)
+            chapter = self._write_chapter_markdown(chapter, paths, body)
             self._write_json(paths["json"], chapter)
             self._write_json(paths["review"], review)
             commit = self.commit(

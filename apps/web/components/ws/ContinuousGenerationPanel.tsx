@@ -46,7 +46,7 @@ export function ContinuousGenerationPanel({
   const status = job ? STATUS_LABELS[job.status] : "未运行";
   const progress = job
     ? `${status} · 已完成 ${job.completed_count}/${job.requested_count} 章`
-    : "选择数量后开始，任务会按顺序生成并保存每一章。";
+    : "选择数量后开始，任务会自动生成并将通过门禁的章节写入正式正文。";
 
   return (
     <section className="ws-card" aria-label="连续生产">

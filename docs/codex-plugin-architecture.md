@@ -82,6 +82,17 @@ dashboard
 
 The MCP tools are thin wrappers over backend HTTP APIs. This keeps one source of truth while giving Codex typed operations instead of fragile shell parsing.
 
+## File-project chapter candidates
+
+The repository MCP server supports newline-delimited stdio. Start it from a checked-out repository so it can import the existing HTTP client. Set `NOVEL_AUTOGROWTH_API_BASE` and `NOVEL_AUTOGROWTH_WEB_BASE` to the API and workbench that use the same book directory.
+
+```powershell
+$server = (Resolve-Path 'plugins/novel-autogrowth/mcp/novel_autogrowth_mcp.py').Path
+codex mcp add novelflow-candidates --env NOVEL_AUTOGROWTH_API_BASE=http://127.0.0.1:8000 --env NOVEL_AUTOGROWTH_WEB_BASE=http://127.0.0.1:3000 -- python $server
+```
+
+Use the `file:` project ID displayed by the workbench. Read formal progress with `get_writing_progress` and chapter inputs with `get_writing_packet`. The `generate_chapter_candidate` tool returns a job ID, which `get_chapter_job` uses to find the saved candidate. Open the link returned by `get_chapter_candidate` so the author can edit, recheck, and confirm in the workbench. Query the same project again after confirmation to see its updated formal chapter.
+
 ## CLI Fallback
 
 The CLI remains available when MCP is not installed or the plugin server cannot start:

@@ -16,6 +16,14 @@ from packages.story_core.novel_type_ids import canonical_novel_type_id
 
 SKILL_PACK_SCHEMA_VERSION = "skill-pack/v1"
 DEFAULT_SKILL_PACKS_DIR = Path("data") / "skill-packs"
+_SKILL_CATALOG = json.loads(Path(__file__).with_name("skill_catalog.json").read_text(encoding="utf-8"))
+_CATEGORY_PURPOSES = {
+    "writing": ["writer"],
+    "polish": ["writer", "style"],
+    "review": ["reviewer"],
+    "planning": ["outline", "chapter_plan"],
+    "support": ["workflow", "text"],
+}
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 _MANDATORY_HEADING_MARKERS = (
     "\u89c4\u5219",
@@ -39,6 +47,7 @@ class SkillModule:
     purposes: list[str]
     content: str
     relative_path: str
+    presentation: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +78,7 @@ class SkillPack:
                     "summary": module.summary,
                     "purposes": module.purposes,
                     "relative_path": module.relative_path,
+                    "presentation": module.presentation,
                 }
                 for module in self.modules
             ],
@@ -353,10 +363,14 @@ def infer_skill_purposes(*values: str) -> list[str]:
     return purposes or ["general"]
 
 
-def _declared_purposes(meta: Mapping[str, str], *fallback_values: str) -> list[str]:
+def _declared_purposes(meta: Mapping[str, str], module_id: str, presentation: dict[str, str] | None) -> list[str]:
     raw = str(meta.get("purposes") or "")
     declared = [item.strip() for item in raw.split(",") if item.strip()]
-    return list(dict.fromkeys(declared)) or infer_skill_purposes(*fallback_values)
+    if declared:
+        return list(dict.fromkeys(declared))
+    if presentation:
+        return list(_CATEGORY_PURPOSES[presentation["category"]])
+    return infer_skill_purposes(module_id, meta.get("description", ""))
 
 
 def _load_manifest(root: Path, root_skill_text: str) -> dict[str, Any]:
@@ -391,18 +405,15 @@ def load_skill_pack(path: str | Path) -> SkillPack:
             content = _read_text(skill_md)
             meta = _frontmatter(content)
             module_id = normalize_skill_id(str(meta.get("name") or module_root.name))
+            presentation = _SKILL_CATALOG.get(skill_id, {}).get(module_id)
             modules.append(
                 SkillModule(
                     module_id=module_id,
                     title=str(meta.get("name") or module_root.name),
                     description=str(meta.get("description") or ""),
                     summary=_plain_summary(content),
-                    purposes=_declared_purposes(
-                        meta,
-                        module_id,
-                        str(meta.get("name") or ""),
-                        str(meta.get("description") or ""),
-                    ),
+                    purposes=_declared_purposes(meta, module_id, presentation),
+                    presentation=presentation,
                     content=content,
                     relative_path=str(skill_md.relative_to(root)).replace("\\", "/"),
                 )

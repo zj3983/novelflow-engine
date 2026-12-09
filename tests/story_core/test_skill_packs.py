@@ -22,6 +22,33 @@ from packages.story_core.skill_packs import (
 )
 
 
+def test_catalog_methods_reach_the_corresponding_prompt(tmp_path, monkeypatch):
+    from packages.story_core.contextual_prose_review import build_contextual_prose_prompt, chapter_review_inputs
+    from packages.story_core.genre_stages.common_writer import resolve_writer_skill_context
+
+    monkeypatch.setenv("NOVEL_AUTOGROWTH_SKILL_PACKS_DIR", str(Path(__file__).parents[2] / "data" / "skill-packs"))
+    pack = "chinese-webnovel-skills"
+    (tmp_path / ".webnovel").mkdir()
+    project_path = tmp_path / ".webnovel" / "project.json"
+    selected = [f"{pack}::{module}" for module in ("aidetect", "deslop", "outline")]
+    project_path.write_text(json.dumps({"enabled_skill_ids": [pack], "enabled_skill_module_ids": selected}))
+    catalog = {m["module_id"]: m for m in skill_packs.get_skill_pack(pack).summary()["modules"]}
+    assert [catalog[m]["presentation"]["category"] for m in ("aidetect", "deslop", "outline")] == [
+        "review", "polish", "planning",
+    ]
+    writer = resolve_writer_skill_context([pack], selected, genre_id="xianxia")["writer"]
+    assert [m["module_id"] for m in writer[0]["modules"]] == ["deslop"]
+    for purpose in ("outline", "chapter_plan"):
+        planning = skill_pack_prompt_context([pack], enabled_module_ids=selected, purpose=purpose, compact=True)
+        assert [m["module_id"] for m in planning[0]["modules"]] == ["outline"]
+    review = chapter_review_inputs(tmp_path, 1)
+    assert [m["module_id"] for m in review["review_skills"][0]["modules"]] == ["aidetect"]
+    review["character_cards"] = ["长" * 35000]
+    assert '"module_id": "aidetect"' in build_contextual_prose_prompt("山门洞开。", review)
+    project_path.write_text(json.dumps({"enabled_skill_ids": [pack], "enabled_skill_module_ids": []}))
+    assert "review_skills" not in chapter_review_inputs(tmp_path, 1)
+
+
 def _write_pack(root: Path) -> Path:
     pack = root / "openwrite-like"
     (pack / "skills" / "writer").mkdir(parents=True)

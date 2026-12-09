@@ -1,5 +1,7 @@
 "use client";
+import Link from "next/link";
 import { useCallback, useState } from "react";
+import { VolumeReviewCard } from "../../../../components/ws/VolumeReviewCard";
 import { PageHeader } from "../../../../components/ws/PageHeader";
 import { useProjectWorkspace } from "../../../../components/ws/ProjectWorkspaceProvider";
 import { getBuildProduct } from "./product-api";
@@ -9,7 +11,7 @@ import { WorkflowNotice } from "./WorkflowNotice";
 import styles from "./build.module.css";
 
 export default function BuildWorkbenchPage() {
-  const { projectId, encodedProjectId } = useProjectWorkspace();
+  const { projectId, encodedProjectId, project, refresh } = useProjectWorkspace();
   const [selection, setSelection] = useState<string>();
   const load = useCallback(() => getBuildProduct(projectId, selection), [projectId, selection]);
   const { view, loading, unavailable, busy, dirty, setDirty, error, message, reload, onAction } = useProductScreen(projectId, load);
@@ -22,8 +24,13 @@ export default function BuildWorkbenchPage() {
       <WorkflowNotice status={view.status} title="当前创作阶段">
         <progress className={styles.progress} aria-label="准备进度" value={view.progress.completed} max={Math.max(1, view.progress.total)} />
         <p>{view.progress.label}</p>
+        {view.actions.some(a => a.label === "开始准备故事" && a.enabled) && <div className="ws-action-row">
+          <Link className="ws-text-link" href={`/projects/${encodedProjectId}/trial`}>按现有想法试写</Link>
+          {project?.pipeline_stage !== "outlining" && <Link className="ws-text-link" href={`/projects/${encodedProjectId}/setup`}>选择故事方向</Link>}
+        </div>}
         <ProductActions actions={view.actions} busy={busy || loading || unavailable || dirty} onAction={onAction} />
       </WorkflowNotice>
+      {view.volume_review && <VolumeReviewCard review={view.volume_review} projectId={projectId} onSaved={() => { refresh(); void reload(); }} />}
       {view.notices?.map((notice, index) => <p className="ws-card__hint" key={index}>{notice}</p>)}
       {view.forms?.map((form) => <ProductEditor key={form.title} form={form} busy={busy || loading || unavailable} onAction={onAction} onDirty={(value) => setDirty(value, form.title)} />)}
       {dirty ? <p role="status">正在编辑，请先保存或取消，再切换内容。</p> : null}

@@ -1,3 +1,5 @@
+import type { ConfirmedVolumeReview } from "../../../../lib/api";
+
 export type ProductStatus = {
   label: string;
   tone: "neutral" | "success" | "warning" | "danger";
@@ -18,6 +20,7 @@ export type ProductCommon = {
   refresh_after_ms?: number;
 };
 export type BuildProduct = ProductCommon & {
+  volume_review?: ConfirmedVolumeReview;
   progress: { completed: number; total: number; label: string };
   parts: Array<{ selection: string; title: string; status: ProductStatus }>;
   selected?: {

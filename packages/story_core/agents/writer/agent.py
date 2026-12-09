@@ -23,6 +23,7 @@ from packages.story_core.genre_stages.common_writer import (
     resolve_writer_skill_context,
     writer_skill_trace,
 )
+from packages.story_core.slang_research import add_slang_references
 
 from ..contracts import WriterRequest, WriterResult
 from .prompt import build_writer_prompt
@@ -121,7 +122,11 @@ def _writer_prompt_request(
     trace_ids = [item["key"] for item in writer_skill_trace(skill_context)]
     context_chars = len(json.dumps(skill_context, ensure_ascii=False)) if skill_context else 0
     prompt_request = request.model_copy(
-        update={"craft_modules": [*regular_modules, *loaded_modules]}
+        update={
+            "craft_modules": [*regular_modules, *loaded_modules],
+            "enabled_skill_ids": selected_skill_ids or skill_ids,
+            "enabled_skill_module_ids": selected_module_ids,
+        }
     )
     return prompt_request, trace_ids, context_chars
 
@@ -414,6 +419,22 @@ class WriterAgent:
         if budget:
             prompt_request = prompt_request.model_copy(update={"draft_token_budget":budget})
         prompt = build_writer_prompt(prompt_request)
+        if draft_body is None:
+            plan = request.director_artifact
+            scene = "\n".join(
+                " ".join((
+                    beat.location, beat.action, beat.result, beat.purpose, beat.conflict,
+                    beat.emotional_turn, *(intent.move for intent in beat.character_intents),
+                ))
+                for beat in plan.scene_beats
+            ) or plan.chapter_goal
+            prompt = add_slang_references(
+                prompt,
+                skill_ids=prompt_request.enabled_skill_ids,
+                module_ids=prompt_request.enabled_skill_module_ids,
+                scene=scene,
+                guidance="\n".join((request.writing_guidance, request.rewrite_guidance)),
+            )
         skill_metadata = {
             "loaded_skill_module_ids": loaded_skill_module_ids,
             "writer_skill_context_chars": writer_skill_context_chars,

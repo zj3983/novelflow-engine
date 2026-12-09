@@ -77,6 +77,7 @@ from packages.story_core.pipeline.context_stage import (
 from packages.story_core.pipeline.planning_stage import resolve_chapter_plan
 from packages.story_core.pipeline.simulation_stage import prepare_simulation_stage
 from packages.story_core.pipeline.writing_stage import generate_chapter_body
+from packages.story_core.slang_research import add_slang_references
 from packages.story_core.pipeline.quality_stage import QualityStageCallbacks, run_quality_stage
 from packages.story_core.pipeline.review_revision_stage import (
     ReviewRevisionCallbacks,
@@ -4281,13 +4282,13 @@ class StoryOrchestrator:
         # Managed generation reviews/revises before fact extraction. Reuse the
         # final body-matched review; do not review once more after extracting facts.
         if director_runtime is None and writer_runtime is None and consistency_runtime is None:
-            from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_plan
+            from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_inputs
             from hashlib import sha256
 
             contextual = getattr(bundle, "contextual_review", None) or {}
             if contextual.get("body_sha256") != sha256(legacy_bundle.body.encode()).hexdigest():
                 contextual = review_contextual_prose(legacy_bundle.body, {
-                "upstream_chapter_plan": chapter_review_plan(project_root, chapter_number),
+                **chapter_review_inputs(project_root, chapter_number),
                 "chapter_number": chapter_number, "genre": story.genre, "style": story.style,
                 "character_cards": legacy_bundle.character_cards,
                 "chapter_intent": legacy_bundle.chapter_intent, "scene_cards": legacy_bundle.scene_cards,
@@ -4585,6 +4586,16 @@ class StoryOrchestrator:
             working_story,
             chapter_number,
             writer_plan,
+        )
+        body_prompt = add_slang_references(
+            body_prompt, skill_ids=working_story.enabled_skill_ids,
+            module_ids=working_story.enabled_skill_module_ids,
+            scene="\n".join(
+                " ".join((card.get("location", ""), card.get("purpose", ""), card.get("conflict", ""),
+                          *card.get("must_show", [])))
+                for card in scene_cards
+            ) or str(chapter_seed.get("outline_anchor") or ""),
+            guidance=working_story.writing_guidance,
         )
         writer_skill_context = _skill_context_for_prompt(
             working_story,

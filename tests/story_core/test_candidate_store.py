@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 from packages.story_core.candidate_draft import CandidateDraft
@@ -26,6 +27,22 @@ def test_candidate_store_does_not_return_candidates_from_other_projects(tmp_path
 
     assert [item.project_id for item in store.list(project_id="p-1")] == ["p-1"]
     assert store.get("missing") is None
+
+
+def test_summary_index_recovers_legacy_files_and_external_changes(tmp_path):
+    store = CandidateStore(tmp_path)
+    draft = CandidateDraft.create(project_id=tmp_path.name, chapter_number=3, body="旧版候选")
+    store.directory.mkdir(parents=True)
+    path = store.directory / f"{draft.candidate_id}.json"
+    path.write_text(json.dumps(draft.to_dict()), encoding="utf-8")
+    assert store.summaries()[0]["status"] == "pending"
+    assert list(store.directory.iterdir()) == [path]
+
+    path.write_text(json.dumps(draft.confirm().to_dict()), encoding="utf-8")
+    reopened = CandidateStore(tmp_path)
+    assert reopened.summaries()[0]["status"] == "confirmed"
+    path.unlink()
+    assert reopened.summaries() == []
 
 
 def test_saving_latest_candidate_supersedes_pending_candidate_for_same_chapter(tmp_path):
@@ -95,7 +112,7 @@ def test_file_project_store_confirms_regeneration_candidate_with_original_operat
     project_store.candidate_store.save(draft)
     captured = {}
 
-    def record_persist(bundle, *, operation, commit_message=None, accept_quality_warnings=False):
+    def record_persist(bundle, *, operation, commit_message=None, accept_quality_warnings=False, confirmed_title=None):
         captured["operation"] = operation
         captured["accept_quality_warnings"] = accept_quality_warnings
         return {"chapter_number": 2, "chapter_title": "第二章"}

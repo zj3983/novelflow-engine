@@ -1147,26 +1147,14 @@ def test_director_and_writer_preserve_distinct_scene_intents() -> None:
     assert len(artifact.scene_beats[0].character_intents) == 2
     assert artifact.scene_beats[0].character_intents[0].move != artifact.scene_beats[0].character_intents[1].move
     prompt = build_writer_prompt(
-        type("Request", (), {
-            "director_artifact": artifact,
-            "project_title": "测试",
-            "genre": "玄幻",
-            "writing_style": "",
-            "writing_guidance": "",
-            "writing_reference": "",
-            "rewrite_guidance": "",
-            "target_chars": {"min": 100, "max": 200},
-            "acceptance_chars": {"min": 50, "max": 300},
-            "repair_length": False,
-            "previous_tail": "",
-            "continuity_facts": [],
-            "character_cards": [],
-            "entity_cards": [],
-            "world_rules": [],
-            "craft_modules": [],
-            "enabled_skill_ids": [],
-            "enabled_skill_module_ids": None,
-        })()
+        WriterRequest(
+            chapter_number=artifact.chapter_number,
+            director_artifact=artifact,
+            project_title="测试",
+            genre="玄幻",
+            target_chars={"min": 100, "max": 200},
+            acceptance_chars={"min": 50, "max": 300},
+        )
     )
     assert "确认伤势" in prompt and "插入一句玩笑" in prompt
     assert "不得直接改写成旁白解释" in prompt

@@ -97,6 +97,28 @@ def test_complete_opening_canonical_handoff_and_atomic_publication(tmp_path):
     runtime.assert_sources_current(store)
 
 
+def test_opening_rejects_empty_near_term_choices_and_validates_events_in_one_place(tmp_path):
+    store, graph, service = opening_store(tmp_path)
+    complete_opening(store, graph, service)
+    payloads = opening_payloads()
+    seeds = payloads["character_seeds"]
+    lead = next(card for card in seeds["character_seeds"] if card["character_tier"] == "protagonist")
+    lead["immediate_goal"] = "待查"
+    assert not service.validate("character_seeds", seeds).passed
+    book = payloads["book_outline"]
+    book["overall"].update(core_ending_chapter=1, planned_length=0)
+    assert not service.validate("book_outline", book).passed
+    book["overall"].update(core_ending_chapter=10, planned_length=3)
+    assert not service.validate("book_outline", book).passed
+    volume = payloads["volume_plan"]
+    for arc in volume["arcs"]:
+        arc["story_nodes"] = []
+    assert service.validate("volume_plan", volume).passed
+    chains = payloads["event_chains"]
+    chains["event_chains"][0]["nodes"] = []
+    assert not service.validate("event_chains", chains).passed
+
+
 def test_story_edit_stales_world_and_entire_opening_chain(tmp_path):
     store, graph, service = opening_store(tmp_path)
     complete_opening(store, graph, service)

@@ -184,7 +184,7 @@ class CandidateConfirmationStoreMixin:
             or self.state().get("story_id")
             or self.root.name
         )
-        if candidate.project_id != project_id:
+        if candidate.project_id.removeprefix("file:") != project_id.removeprefix("file:"):
             raise FileNotFoundError("candidate_not_found")
         if candidate.status == "confirmed":
             return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
@@ -225,6 +225,7 @@ class CandidateConfirmationStoreMixin:
                 payload,
                 operation=candidate.operation,
                 accept_quality_warnings=accept_quality_warnings,
+                confirmed_title=candidate.chapter_title,
             )
             # Apply the candidate's continuity delta to the
             # project canon so the next chapter's director
