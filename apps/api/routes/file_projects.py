@@ -1682,11 +1682,15 @@ def _writing_resume_payload(
     job = _load_file_generation_job(store)
     if job and (job.get("candidate_only") or job.get("operation") == "candidate_review"):
         if job.get("status") in {"queued", "running"} and job.get("executor_session") == _file_generation_session:
-            return {
-                "kind": "reviewing" if job.get("operation") == "candidate_review" else "generating",
+            reviewing = job.get("operation") == "candidate_review"
+            resume = {
+                "kind": "reviewing" if reviewing else "generating",
                 "chapter_number": job.get("target_chapter") or current_chapter + 1,
                 "job_id": job["job_id"],
             }
+            if reviewing:
+                resume["candidate_id"] = job["review_candidate_id"]
+            return resume
     candidate = latest_pending_candidate(store, _public_project_id(store), current_chapter)
     if candidate:
         review_state = candidate["review_state"]

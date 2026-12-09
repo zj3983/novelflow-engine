@@ -1,8 +1,9 @@
-import time
+from functools import partial
 from pathlib import Path
 
 import pytest
 
+from apps.api.routes import file_projects
 from packages.story_core.agents import pipeline
 from tests.api.test_creation_product_routes import client_for, tree
 from tests.story_core.test_candidate_confirmation_transaction import _write_json
@@ -103,15 +104,24 @@ def test_author_edits_rechecks_and_confirms_the_reviewed_version(tmp_path, monke
     expected = edit["workflow"]["revision"]
     premature = client.post(f"{edited_path}/confirm", params={"expected": expected, "force": True})
     assert premature.json()["detail"] == "candidate_review_required"
-    review = client.post(f"{edited_path}/recheck", json={"expected": expected})
-    assert review.status_code == 200, review.text
-    job_id = review.json()["job_id"]
-    deadline = time.monotonic() + 10
-    while True:
-        job = client.get(f"{base}/generation-jobs/{job_id}").json()
-        if job["status"] not in {"queued", "running"} or time.monotonic() >= deadline:
-            break
-        time.sleep(0.05)
+    scheduled = []
+    with monkeypatch.context() as paused_executor:
+        paused_executor.setattr(
+            file_projects._file_generation_executor, "submit",
+            lambda run, *args, **kwargs: scheduled.append(partial(run, *args, **kwargs)),
+        )
+        review = client.post(f"{edited_path}/recheck", json={"expected": expected})
+        assert review.status_code == 200, review.text
+        job_id = review.json()["job_id"]
+        list_resume = client.get("/file-projects").json()[0]["writing_resume"]
+        detail_resume = client.get(base).json()["writing_resume"]
+    [run_review] = scheduled
+    run_review()
+
+    assert list_resume == detail_resume == {
+        "kind": "reviewing", "chapter_number": 1, "job_id": job_id, "candidate_id": edited_id,
+    }
+    job = client.get(f"{base}/generation-jobs/{job_id}").json()
     assert job["status"] == "completed", job
     assert job["candidate_id"] == edited_id
     reviewed = client.get(edited_path).json()["workflow"]
