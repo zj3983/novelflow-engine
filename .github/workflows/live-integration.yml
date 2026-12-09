@@ -68,7 +68,8 @@ concurrency:
 jobs:
   live-integration:
     name: Live API / Browser
-    runs-on: ubuntu-latest
+    # Playwright 1.55.1 supports Chromium on this image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       INTEGRATION_API_PORT: "8187"
