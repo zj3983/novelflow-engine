@@ -28,7 +28,8 @@ jobs:
       - run: uv run pytest -q
 
   web:
-    runs-on: ubuntu-latest
+    # Playwright 1.55 only supports Chromium on the pinned Ubuntu image.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: apps/web
