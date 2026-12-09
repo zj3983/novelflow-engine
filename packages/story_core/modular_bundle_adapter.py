@@ -7,6 +7,7 @@ from typing import Any
 from packages.story_core.chapter_history import apply_chapter_history
 from packages.story_core.engine import ChapterBundle
 from packages.story_core.models import StoryState
+from packages.story_core.review.prose_checks import run_prose_checks, contextualize_rule_checks
 
 
 def adapt_modular_bundle_to_legacy(
@@ -140,6 +141,7 @@ def adapt_modular_bundle_to_legacy(
         ):
             character_cards.append(dict(card))
     quality_report: dict[str, Any] = {
+        **run_prose_checks(str(modular_bundle.body or ""), genre_context={"genre": story.genre}),
         "ok": writing_review_pass,
         "schema_version": "file-writing-review/v1",
         "writing_review": {
@@ -150,6 +152,9 @@ def adapt_modular_bundle_to_legacy(
                     "code": str(finding.get("code") or ""),
                     "message": str(finding.get("message") or ""),
                     "source": str(finding.get("source") or "consistency"),
+                    "quote": str(finding.get("quote") or ""),
+                    "evidence_chapter": finding.get("evidence_chapter"),
+                    "blocking": True,
                 }
                 for finding in blocking_findings
             ],
@@ -158,12 +163,17 @@ def adapt_modular_bundle_to_legacy(
                     "code": str(finding.get("code") or ""),
                     "message": str(finding.get("message") or ""),
                     "source": str(finding.get("source") or "consistency"),
+                    "quote": str(finding.get("quote") or ""),
+                    "evidence_chapter": finding.get("evidence_chapter"),
+                    "blocking": False,
                 }
                 for finding in non_blocking_findings
             ],
             "source": "modular_pipeline",
         },
         "modular_pipeline": {
+            "consistency_checked": not any(finding.get("code") in {
+                "consistency.unavailable", "consistency.invalid_response", "candidate.semantic_unverified"} for finding in raw_findings),
             "director_artifact_present": True,
             "fact_extractor_chapter": (
                 continuity_delta.chapter_number
@@ -198,6 +208,10 @@ def adapt_modular_bundle_to_legacy(
             },
         },
     }
+    semantic_review = getattr(modular_bundle, "candidate_semantic_review", None)
+    if semantic_review:
+        quality_report["candidate_semantic_review"] = dict(semantic_review)
+    quality_report = contextualize_rule_checks(quality_report)
     scene_results = [
         str(beat.result or "").strip()
         for beat in scene_beats
@@ -261,5 +275,6 @@ def adapt_modular_bundle_to_legacy(
             "fact_extractor",
         ],
         context_snapshot_id=f"modular-pipeline:chapter-{chapter_number}",
+        director_artifact=director_artifact.model_dump(mode="json"),
         continuity_delta=continuity_delta,
     )
