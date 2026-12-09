@@ -59,6 +59,7 @@ from packages.story_core.attribute_allocation import (
     rebuild_attribute_progression,
 )
 from packages.story_core.chapter_continuity import build_continuity_interface
+from packages.story_core.book_style import book_writing_preferences
 from packages.story_core.chapter_history import replace_chapter_record
 from packages.story_core.chapter_length_policy import (
     CHAPTER_HARD_MAX_CHARS,
@@ -163,7 +164,10 @@ from packages.story_core.outline_plan_store import OutlinePlanStoreMixin
 from packages.story_core.chapter_read_model import FileProjectReadMixin
 from packages.story_core.chapter_normalization import ChapterNormalizationMixin
 from packages.story_core.project_profile_store import ProjectProfileStoreMixin
-from packages.story_core.persistence.candidate_confirmation_store import CandidateConfirmationStoreMixin
+from packages.story_core.persistence.candidate_confirmation_store import (
+    CandidateConfirmationStoreMixin,
+    _assert_candidate_delta_evidence,
+)
 from packages.story_core.chapter_state_sync import ChapterStateSyncMixin
 from packages.story_core.chapter_entity_projection import ChapterEntityProjectionMixin
 from packages.story_core.writing_context_store import WritingContextStoreMixin
@@ -458,35 +462,37 @@ def _without_monster_stat_surfaces(text: str) -> str:
     return compact_monster_panel.sub("", text)
 
 
-def _chapter_length_review(body: str) -> dict[str, Any]:
+def _chapter_length_review(body: str, *, goal: int | None = None) -> dict[str, Any]:
+    from packages.story_core.chapter_length_policy import target_chars, acceptance_chars
+    target, accepted = target_chars(goal), acceptance_chars(goal)
     body_chars = len("".join(str(body or "").split()))
     issues: list[str] = []
     acceptance_issues: list[str] = []
-    if body_chars < FILE_CHAPTER_TARGET_MIN_CHARS:
-        issues.append(f"章节字数偏少：当前约{body_chars}字，目标不少于{FILE_CHAPTER_TARGET_MIN_CHARS}字。")
-    elif body_chars > FILE_CHAPTER_MAX_CHARS:
-        issues.append(f"章节字数偏多：当前约{body_chars}字，目标不超过{FILE_CHAPTER_MAX_CHARS}字。")
-    if body_chars < FILE_CHAPTER_MIN_CHARS:
-        acceptance_issues.append(f"章节字数偏少：当前约{body_chars}字，最低要求{FILE_CHAPTER_MIN_CHARS}字。")
-    elif body_chars > FILE_CHAPTER_HARD_MAX_CHARS:
-        acceptance_issues.append(f"章节字数超标：当前约{body_chars}字，建议不超过{FILE_CHAPTER_MAX_CHARS}字。")
+    if body_chars < target["min"]:
+        issues.append(f"章节字数偏少：当前约{body_chars}字，目标不少于{target['min']}字。")
+    elif body_chars > target["max"]:
+        issues.append(f"章节字数偏多：当前约{body_chars}字，目标不超过{target['max']}字。")
+    if body_chars < accepted["min"]:
+        acceptance_issues.append(f"章节字数偏少：当前约{body_chars}字，最低要求{accepted['min']}字。")
+    elif body_chars > accepted["max"]:
+        acceptance_issues.append(f"章节字数超标：当前约{body_chars}字，建议不超过{target['max']}字。")
     return {
         "pass": not issues,
         "acceptance_pass": not acceptance_issues,
         "body_chars": body_chars,
-        "min_chars": FILE_CHAPTER_TARGET_MIN_CHARS,
-        "hard_min_chars": FILE_CHAPTER_MIN_CHARS,
-        "max_chars": FILE_CHAPTER_MAX_CHARS,
-        "hard_max_chars": FILE_CHAPTER_HARD_MAX_CHARS,
+        "min_chars": target["min"],
+        "hard_min_chars": accepted["min"],
+        "max_chars": target["max"],
+        "hard_max_chars": accepted["max"],
         "issues": issues,
         "acceptance_issues": acceptance_issues,
     }
 
 
-def _assert_auto_chapter_length(body: str, *, operation: str) -> None:
+def _assert_auto_chapter_length(body: str, *, operation: str, goal: int | None = None) -> None:
     """Reject generated chapters that cannot satisfy the file-project length gate."""
 
-    length_review = _chapter_length_review(body)
+    length_review = _chapter_length_review(body, goal=goal)
     if length_review.get("acceptance_pass", True):
         return
     body_chars = int(length_review.get("body_chars") or 0)
@@ -1093,7 +1099,7 @@ def _synthesize_v2_review_result(simplified: dict[str, Any]) -> dict[str, Any]:
         if text and text not in revision_plan_items:
             revision_plan_items.append(text)
     findings: list[ReviewFinding] = []
-    issues = simplified.get("issues") or []
+    issues = simplified.get("findings") or simplified.get("issues") or []
     for index, issue in enumerate(issues):
         if isinstance(issue, str):
             message = issue.strip()
@@ -1118,19 +1124,23 @@ def _synthesize_v2_review_result(simplified: dict[str, Any]) -> dict[str, Any]:
         if isinstance(issue, dict) and "blocking" in issue:
             explicit_blocking = bool(issue.get("blocking"))
         blocking = explicit_blocking if explicit_blocking is not None else has_hard_errors
-        category = "hard" if blocking else "prose"
+        category = str(issue.get("category") or "") if isinstance(issue, dict) else ""
+        if category not in {"hard", "dialogue", "ai_flavor", "prose"}:
+            category = "hard" if blocking else "prose"
         findings.append(
             ReviewFinding(
-                code=f"legacy.{_slugify_text(message)}",
+                code=str(issue.get("code") or f"legacy.{_slugify_text(message)}") if isinstance(issue, dict) else f"legacy.{_slugify_text(message)}",
                 category=category,
                 blocking=blocking,
                 message=message,
                 suggestion=suggestion,
-                source="legacy_v1_projection",
+                source=str(issue.get("source") or "legacy_v1_projection") if isinstance(issue, dict) else "legacy_v1_projection",
+                evidence=str(issue.get("evidence") or "") if isinstance(issue, dict) else "",
             )
         )
     result = ReviewResult.from_findings(findings)
     payload = result.to_dict()
+    payload["diagnostics"] = {**payload["diagnostics"], **(simplified.get("diagnostics") or {})}
     # Carry the v1 report-level booleans through so callers that read
     # them directly (front-end fallback, downstream checks) keep
     # working.
@@ -1644,8 +1654,17 @@ class FileProjectStore(
         )
 
     @_with_project_update_lock
-    def set_prompt_template_override(self, key: str, content: str) -> dict[str, Any]:
+    def set_prompt_template_override(
+        self,
+        key: str,
+        content: str,
+        *,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
         base = get_global_prompt_template(key)
+        current, _ = self._effective_prompt_template_object(key)
+        if expected_version is not None and current.version != expected_version:
+            raise ValueError("prompt_template_revision_conflict")
         candidate = PromptTemplate(
             key=base.key,
             title=base.title,
@@ -1667,8 +1686,16 @@ class FileProjectStore(
         return self.effective_prompt_template(key)
 
     @_with_project_update_lock
-    def delete_prompt_template_override(self, key: str) -> dict[str, Any]:
+    def delete_prompt_template_override(
+        self,
+        key: str,
+        *,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
         get_global_prompt_template(key)
+        current, _ = self._effective_prompt_template_object(key)
+        if expected_version is not None and current.version != expected_version:
+            raise ValueError("prompt_template_revision_conflict")
         overrides = self._prompt_template_overrides()
         overrides.pop(key, None)
         self._write_json_atomic(
@@ -2635,6 +2662,9 @@ class FileProjectStore(
         quality_report: dict[str, Any] | None = None,
         operation: str = "generate",
         opening_authority: dict[str, Any] | None = None,
+        bind_review: bool = False,
+        emit_progress: bool = True,
+        preserve_existing: bool = False,
     ) -> CandidateDraft:
         submission_payload = self._bundle_to_dict(bundle)
         if opening_authority is not None:
@@ -2700,7 +2730,27 @@ class FileProjectStore(
             continuity_delta=continuity_delta,
             context_trace_ids=context_trace_ids,
         )
-        self.candidate_store.save_latest(candidate)
+        if bind_review:
+            from packages.story_core.candidate_editing import review_digest
+            from packages.story_core.opening_build.execution import source_fingerprint
+            warnings = (candidate.quality_report.get("writing_review") or {}).get("warnings") or []
+            unavailable = ((candidate.quality_report.get("modular_pipeline") or {}).get("consistency_checked") is not True
+                or any(isinstance(item, dict) and item.get("code") in {
+                    "consistency.unavailable", "consistency.invalid_response"} for item in warnings))
+            candidate.review_binding = {"state": "unchecked" if unavailable else "checked",
+                                        "source": source_fingerprint(self)}
+            if not unavailable:
+                candidate.review_binding["result"] = review_digest(candidate)
+        if preserve_existing:
+            self.candidate_store.save(candidate)
+        else:
+            self.candidate_store.save_latest(candidate)
+        if emit_progress:
+            self._report_candidate_output(candidate)
+        return candidate
+
+    @staticmethod
+    def _report_candidate_output(candidate: CandidateDraft) -> None:
         report_generation_progress(
             build_chapter_pipeline_event(
                 "candidate_output",
@@ -2718,7 +2768,6 @@ class FileProjectStore(
                 },
             )
         )
-        return candidate
 
     def _extract_continuity_delta(
         self,
@@ -2809,7 +2858,7 @@ class FileProjectStore(
         (defense in depth against tampering) but the candidate
         card no longer lies about the verdict.
         """
-        length_review = _chapter_length_review(body)
+        length_review = _chapter_length_review(body, goal=self.project().get("target_chapter_words"))
         if quality_report is None:
             quality_report = getattr(bundle, "quality_report", None)
         if not isinstance(quality_report, dict):
@@ -3923,24 +3972,6 @@ class FileProjectStore(
                 "active": True,
             },
             {
-                "name": "药剂师NPC",
-                "triggers": ("药剂师", "药剂铺"),
-                "role": "服务NPC",
-                "location": "起始村药剂铺",
-                "goal": "按规则收取任务材料、出售法力药水并提示下一环任务",
-                "memory": "药剂师NPC负责委托、药水价格和材料提交，话术机械且边界明确。",
-                "active": True,
-            },
-            {
-                "name": "药剂铺老妇人",
-                "triggers": ("灰头巾老妇人", "老妇人", "药剂铺"),
-                "role": "服务NPC",
-                "location": "起始村药剂铺",
-                "goal": "执行药剂铺收货规则：十份一批，少了不收",
-                "memory": "药剂铺老妇人明确毒腺十份一批，不零收；单份交易需走交易木牌。",
-                "active": False,
-            },
-            {
                 "name": "清道夫委托",
                 "triggers": ("清道夫委托", "提交十份灰狼毒腺"),
                 "role": "任务线",
@@ -4054,19 +4085,20 @@ class FileProjectStore(
             )
         return cards
 
-    def _canonical_character_name(self, name: str) -> str:
-        aliases = {
-            "药剂师NPC": "药剂师洛婶",
-            "药剂师": "药剂师洛婶",
-            "药剂铺老妇人": "药剂师洛婶",
-            "灰头巾老妇人": "药剂师洛婶",
-            "老妇人": "药剂师洛婶",
-            "洛婶": "药剂师洛婶",
-            "补给商·铁栓": "仓库管理员铁栓",
-            "补给商铁栓": "仓库管理员铁栓",
-            "铁栓": "仓库管理员铁栓",
-        }
-        return aliases.get(name.strip(), name.strip())
+    def _canonical_character_name(self, name: str, cards: list[Any] | None = None) -> str:
+        """Resolve only aliases explicitly declared in the supplied book roster."""
+        name = name.strip()
+        roster = [card for card in (cards or []) if isinstance(card, dict)]
+        if any(str(card.get("name") or "").strip() == name for card in roster):
+            return name
+        matches: set[str] = set()
+        for card in roster:
+            identity = card.get("identity_profile") if isinstance(card.get("identity_profile"), dict) else {}
+            aliases = [*(card.get("aliases") or []), *(identity.get("aliases") or [])]
+            canonical = str(card.get("name") or "").strip()
+            if canonical and name in [str(alias).strip() for alias in aliases]:
+                matches.add(canonical)
+        return next(iter(matches)) if len(matches) == 1 else name
 
     def _is_character_card(self, card: dict[str, Any]) -> bool:
         name = self._canonical_character_name(str(card.get("name") or ""))
@@ -4083,7 +4115,7 @@ class FileProjectStore(
             if not isinstance(item, dict):
                 continue
             item = dict(item)
-            name = self._canonical_character_name(str(item.get("name") or ""))
+            name = self._canonical_character_name(str(item.get("name") or ""), existing)
             if name:
                 item["name"] = name
             if not self._is_character_card(item):
@@ -4092,7 +4124,7 @@ class FileProjectStore(
                 by_name[name] = dict(item)
         for card in additions:
             card = dict(card)
-            name = self._canonical_character_name(str(card.get("name") or ""))
+            name = self._canonical_character_name(str(card.get("name") or ""), existing)
             if not name:
                 continue
             card["name"] = name
@@ -4259,6 +4291,8 @@ class FileProjectStore(
             normalized_world.continuity_facts,
             chapter_number=chapter_number,
             facts=summary["facts"],
+            replace_chapter=((chapter.get("quality_report") or {}).get("review_repair") or {}).get("fact_review") == "completed"
+                and ((chapter.get("quality_report") or {}).get("candidate_semantic_review") or {}).get("status") in {"completed", "no_changes"},
         )
         foreshadowing = self._parse_foreshadowing_ledger(synced.get("foreshadowing"))
         reconciled_foreshadowing = reconcile_foreshadowing(
@@ -4400,7 +4434,11 @@ class FileProjectStore(
         blueprint.pop("time_state", None)
         blueprint.pop("current_arc", None)
         synced["world_blueprint"] = blueprint
-        if summary["next_focus"] and summary["next_focus"] != "continue":
+        from packages.story_core.longform_lifecycle import author_future_intent
+        author_intent = author_future_intent(self)
+        if author_intent:
+            synced["current_focus"] = author_intent
+        elif summary["next_focus"] and summary["next_focus"] != "continue":
             synced["current_focus"] = summary["next_focus"]
 
         existing_profiles: list[dict[str, Any]] = []
@@ -4408,7 +4446,7 @@ class FileProjectStore(
             if not isinstance(item, dict):
                 continue
             profile = dict(item)
-            name = self._canonical_character_name(str(profile.get("name") or ""))
+            name = self._canonical_character_name(str(profile.get("name") or ""), synced.get("character_profiles") or [])
             if not name:
                 continue
             profile["name"] = name
@@ -4420,7 +4458,7 @@ class FileProjectStore(
             if not isinstance(character, dict):
                 continue
             character = dict(character)
-            name = self._canonical_character_name(str(character.get("name") or ""))
+            name = self._canonical_character_name(str(character.get("name") or ""), existing_profiles)
             if not name:
                 continue
             character["name"] = name
@@ -5149,40 +5187,12 @@ class FileProjectStore(
             raise ValueError("invalid_novel_type")
         return validated_brief.novel_type_id
 
-    @_with_project_update_lock
     def generate_opening_directions(
-        self, generator: Any, *, guidance: str = ""
+        self, generator: Any, *, guidance: str = "", expected_source: str | None = None
     ) -> dict[str, Any]:
-        existing = self.opening_directions()
-        if existing and existing.get("selected_id"):
-            raise ValueError("direction_already_selected")
-        brief = OpeningBrief.model_validate(self.opening_brief())
-        try:
-            current_type_id = self._current_opening_direction_novel_type_id(brief)
-            effective_brief = brief.model_copy(update={"novel_type_id": current_type_id})
-            trope_candidates = self._opening_direction_trope_candidates(effective_brief)
-            result = generator.generate(effective_brief, guidance=guidance.strip())
-            generated_directions = validate_opening_direction_set_primary_tropes(
-                GeneratedOpeningDirectionSet.model_validate(result),
-                trope_candidates,
-            )
-            directions = OpeningDirectionSet.model_validate(
-                generated_directions.model_dump(mode="json")
-            )
-        except Exception as exc:
-            if isinstance(exc, ValueError) and str(exc) == "invalid_novel_type":
-                raise ValueError("opening_direction_generation_failed") from exc
-            if isinstance(exc, ValueError) and str(exc) == "opening_direction_generation_failed":
-                raise
-            raise ValueError("opening_direction_generation_failed") from exc
-        project = {**self.project(), "pipeline_stage": "direction_ready"}
-        self._replace_json_transaction(
-            {
-                self.webnovel_dir / "project.json": project,
-                self.webnovel_dir / "opening_directions.json": directions.model_dump(mode="json"),
-            }
-        )
-        return self.opening_setup()
+        from packages.story_core.opening_setup_store import OpeningSetupStoreMixin
+        return OpeningSetupStoreMixin.generate_opening_directions(
+            self, generator, guidance=guidance, expected_source=expected_source)
 
     @_with_project_update_lock
     def select_opening_direction(self, direction_id: str) -> dict[str, Any]:
@@ -6512,18 +6522,17 @@ class FileProjectStore(
 
         return raw_cards[raw_index if raw_index is not None else -1]
 
-    def complete_character_portrait(self, name: str) -> dict[str, Any]:
-        identifier = str(name or "").strip()
-        visible_state = self.state()
-        cards = visible_state.get("characters") if isinstance(visible_state.get("characters"), list) else []
-        current = next(
-            (dict(item) for item in cards if isinstance(item, dict) and self._character_matches(item, identifier)),
-            None,
+    def complete_character_portrait(
+        self,
+        name: str,
+        *,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        return ProjectProfileStoreMixin.complete_character_portrait(
+            self,
+            name,
+            expected_version=expected_version,
         )
-        if current is None:
-            raise KeyError(f"character_not_found:{identifier}")
-        completed = self._completed_character_card(current, genre=str(visible_state.get("genre") or ""))
-        return self.update_character(str(completed.get("name") or identifier), completed)
 
     def _visible_state_from_chapters(
         self,
@@ -7199,8 +7208,11 @@ class FileProjectStore(
             chapter_number=chapter_number,
             chapter_title=title,
         )
-        if not accept_quality_warnings:
-            _assert_auto_chapter_length(body, operation=operation)
+        # Character limits are a persistence invariant, including forced
+        # confirmation. Accepting style advice must never bypass this gate.
+        if operation in {"generate", "regenerate"} or not accept_quality_warnings:
+            _assert_auto_chapter_length(body, operation=operation, goal=self.project().get("target_chapter_words"))
+        quality_report["length_review"] = _chapter_length_review(body, goal=self.project().get("target_chapter_words"))
 
         review = quality_report
         if "writing_review" not in review:
@@ -7432,11 +7444,25 @@ class FileProjectStore(
         commit_message: str | None = None,
         persist: bool = True,
         accept_quality_warnings: bool = False,
+        require_review: bool = False,
+        required_plan_fingerprint: str | None = None,
     ) -> dict[str, Any]:
         from packages.story_core.engine import StoryEngine
 
         from packages.story_core.opening_build import runtime as opening_runtime, execution as opening_execution
         authority = None
+        source_before = None
+        if require_review:
+            if persist:
+                raise ValueError("candidate_confirmation_required")
+            with project_update_lock(self.root):
+                if required_plan_fingerprint:
+                    from packages.story_core.longform_lifecycle import require_accepted_plan
+                    require_accepted_plan(self, required_plan_fingerprint)
+                if any(c.status == "pending" and c.chapter_number == int(self.persisted_state().get("current_chapter") or 0) + 1
+                       for c in self.candidate_store.list()):
+                    raise ValueError("candidate_pending_confirmation")
+                source_before = opening_execution.source_fingerprint(self)
         if opening_runtime.enabled(self):
             if persist:
                 raise ValueError("opening_candidate_confirmation_required")
@@ -7485,7 +7511,13 @@ class FileProjectStore(
             self.prompt_call_log()
         ):
             bundle = generator.generate_next_chapter(story)
-        if not persist:
+        draft_body = str(bundle.get("body", "") if isinstance(bundle, dict) else getattr(bundle, "body", ""))
+        keep_length_candidate = (
+            accept_quality_warnings
+            and bool(draft_body.strip())
+            and not _chapter_length_review(draft_body, goal=project.get("target_chapter_words"))["acceptance_pass"]
+        )
+        if not persist or keep_length_candidate:
             project_id = str(
                 project.get("project_id")
                 or project.get("active_story_id")
@@ -7495,7 +7527,19 @@ class FileProjectStore(
             with project_update_lock(self.root):
                 if authority is not None:
                     opening_execution.verify(self, authority)
-                candidate = self._save_candidate_from_bundle(bundle, project_id=project_id, opening_authority=authority)
+                if source_before is not None and source_before != opening_execution.source_fingerprint(self):
+                    raise ValueError("candidate_source_changed")
+                if required_plan_fingerprint:
+                    from packages.story_core.longform_lifecycle import require_accepted_plan
+                    require_accepted_plan(self, required_plan_fingerprint)
+                if require_review and any(c.status == "pending" and c.chapter_number == target_chapter
+                                          for c in self.candidate_store.list()):
+                    raise ValueError("candidate_pending_confirmation")
+                candidate = self._save_candidate_from_bundle(bundle, project_id=project_id,
+                    opening_authority=authority, bind_review=require_review, emit_progress=False)
+            # Progress callbacks acquire the executor's job lock. Keep them
+            # outside the project transaction to preserve admission lock order.
+            self._report_candidate_output(candidate)
             return {
                 "schema_version": "file-project-candidate/v1",
                 "root": str(self.root),
@@ -7538,6 +7582,8 @@ class FileProjectStore(
             return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
         if candidate.status != "pending":
             raise ValueError("candidate_not_pending")
+        from packages.story_core.candidate_editing import assert_review_current
+        assert_review_current(self, candidate)
         payload = dict(candidate.submission_payload)
         if not payload:
             raise ValueError("candidate_submission_payload_missing")
@@ -7545,6 +7591,7 @@ class FileProjectStore(
         payload["chapter_title"] = candidate.chapter_title or payload.get("chapter_title")
         _assert_explicit_quality_blocking(candidate.quality_report, operation=candidate.operation)
         _assert_explicit_quality_blocking(payload.get("quality_report"), operation=candidate.operation)
+        _assert_candidate_delta_evidence(candidate)
 
         # The confirmation is the single atomic boundary the user
         # can trust. The body runs the legacy ``persist_bundle``
@@ -7566,6 +7613,33 @@ class FileProjectStore(
             managed_paths=self._managed_paths_for_transaction(),
             managed_directories=self._managed_directories_for_transaction(),
         ):
+            historical_expression_repair = (candidate.operation == "generate" and candidate.chapter_number <=
+                int(self.persisted_state().get("current_chapter") or 0))
+            if historical_expression_repair:
+                # assert_review_current above admitted only a source-bound,
+                # semantically expression-only repair with an empty delta.
+                # Preserve later chapter snapshots and all live story state.
+                from hashlib import sha256
+                chapter_path = self.story_system_dir / "chapters" / f"{candidate.chapter_number:04d}.json"
+                chapter = self._read_json(chapter_path)
+                confirmed = self.chapter(candidate.chapter_number)
+                if candidate.chapter_title != confirmed.get("chapter_title"):
+                    raise ValueError("candidate_historical_edit_locked")
+                body_path = (self.root / str(chapter.get("body_path") or "")).resolve()
+                if body_path.parent != self.chapters_dir.resolve() or not body_path.is_file():
+                    raise ValueError("candidate_review_source_changed")
+                _assert_auto_chapter_length(candidate.body, operation="regenerate", goal=self.project().get("target_chapter_words"))
+                chapter["body_sha256"] = sha256(candidate.body.encode("utf-8")).hexdigest()
+                chapter["body_chars"] = sum(not c.isspace() for c in candidate.body)
+                chapter["quality_report"] = deepcopy(candidate.quality_report)
+                self._write_text(body_path, candidate.body)
+                self._replace_json_transaction({chapter_path: chapter,
+                    self.story_system_dir / "reviews" / f"{candidate.chapter_number:04d}.json": candidate.quality_report})
+                self.commit(message=f"reviewed expression repair chapter {candidate.chapter_number}",
+                            operation="regenerate", chapter_number=candidate.chapter_number)
+                candidate.confirm()
+                self.candidate_store.save(candidate)
+                return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
             self.persist_bundle(
                 payload,
                 operation=candidate.operation,
@@ -7582,8 +7656,8 @@ class FileProjectStore(
             self._wrap_confirmation_in_transaction(candidate)
             from packages.story_core.opening_build.execution import record_confirmation
             record_confirmation(self, candidate)
-        candidate.confirm()
-        self.candidate_store.save(candidate)
+            candidate.confirm()
+            self.candidate_store.save(candidate)
         return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
 
     # --- Transaction-managed paths -----------------------------------------
@@ -7615,6 +7689,7 @@ class FileProjectStore(
         return [
             self.story_system_dir / "chapters",
             self.webnovel_dir / "opening_execution_receipts",
+            self.candidate_store.directory,
             self.story_system_dir / "reviews",
             self.story_system_dir / "continuity",
             self.story_system_dir / "commits",
@@ -8068,6 +8143,8 @@ class FileProjectStore(
                 or []
             ),
             "style": str(current_state.get("style") or project.get("style") or ""),
+            "writing_guidance": book_writing_preferences(project, current_state)["writing_guidance"],
+            "writing_reference": book_writing_preferences(project, current_state)["writing_reference"],
             "current_chapter": 0,
             "author_constraints": deepcopy(
                 project.get("author_constraints")

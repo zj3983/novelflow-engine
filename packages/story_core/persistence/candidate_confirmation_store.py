@@ -9,6 +9,28 @@ from packages.story_core.persistence.project_locking import with_project_update_
 from packages.story_core.relationship_graph import graph_from_character_cards
 
 
+def _assert_candidate_delta_evidence(candidate: Any) -> None:
+    """Recheck the proposed delta against the exact prose being confirmed."""
+    from packages.story_core.continuity.delta import FactSource
+
+    delta = candidate.continuity_delta
+    if delta is None:
+        return
+    if delta.chapter_number != candidate.chapter_number:
+        raise ValueError("candidate_delta_evidence_mismatch")
+    body = "".join(candidate.body.split())
+    for field in type(delta).model_fields:
+        changes = getattr(delta, field)
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if not isinstance(change, FactSource):
+                continue  # reference_validation is metadata, not a state change.
+            evidence = "".join(change.source_sentence.split())
+            if change.chapter_number != candidate.chapter_number or not evidence or evidence not in body:
+                raise ValueError("candidate_delta_evidence_mismatch")
+
+
 # --- Canon registry persistence --------------------------------------------
 
 
@@ -168,11 +190,16 @@ class CandidateConfirmationStoreMixin:
             return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
         if candidate.status != "pending":
             raise ValueError("candidate_not_pending")
+        from packages.story_core.candidate_editing import assert_review_current
+        assert_review_current(self, candidate)
         payload = dict(candidate.submission_payload)
         if not payload:
             raise ValueError("candidate_submission_payload_missing")
         payload["body"] = candidate.body
         payload["chapter_title"] = candidate.chapter_title or payload.get("chapter_title")
+        # Existing unedited candidates may predate review_binding. The atomic
+        # commit still must not apply stale or invented delta evidence.
+        _assert_candidate_delta_evidence(candidate)
 
         # The confirmation is the single atomic boundary the user
         # can trust. The body runs the legacy ``persist_bundle``
@@ -211,8 +238,8 @@ class CandidateConfirmationStoreMixin:
             self._wrap_confirmation_in_transaction(candidate)
             from packages.story_core.opening_build.execution import record_confirmation
             record_confirmation(self, candidate)
-        candidate.confirm()
-        self.candidate_store.save(candidate)
+            candidate.confirm()
+            self.candidate_store.save(candidate)
         return {"schema_version": "file-project-candidate-confirm/v1", "candidate": candidate.to_dict()}
 
     # --- Transaction-managed paths -----------------------------------------
@@ -245,6 +272,7 @@ class CandidateConfirmationStoreMixin:
         return [
             self.story_system_dir / "chapters",
             self.webnovel_dir / "opening_execution_receipts",
+            self.candidate_store.directory,
             self.story_system_dir / "reviews",
             self.story_system_dir / "continuity",
             self.story_system_dir / "commits",

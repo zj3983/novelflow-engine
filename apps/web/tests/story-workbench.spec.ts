@@ -1,3 +1,7 @@
+import type { CandidateDraft } from "../lib/api";
+// Build/Write browser flows are covered by the product-contract suites in
+// build-workbench.spec.ts and full-novel-workflow.spec.ts. Other workspace pages
+// and legacy client unit tests continue to exercise their existing contracts.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -43,7 +47,6 @@ import {
   fetchFileChapter,
   fetchFileStoryOverview,
   fetchOutlineExtensionReadiness,
-  type CandidateDraft,
   type ImportedWorldBlueprint,
   type updateProject,
 } from "../lib/api";
@@ -1134,7 +1137,7 @@ test("write page sends a finished volume to next-volume design", async ({ page }
   });
 
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
-  await expect(page.getByLabel("下一章准备状态")).toContainText("请先设计下一卷");
+  await expect(page.getByLabel("下一章准备状态")).toContainText("先设计新一卷，再生成这一卷的章节细纲。");
   await expect(page.getByRole("button", { name: "生成下一章" })).toBeDisabled();
   await page.getByRole("link", { name: "先设计下一卷" }).click();
   await expect(page).toHaveURL(/outline\?tab=arcs&chapter=2&reason=volume_missing/);
@@ -1159,7 +1162,7 @@ test("write page blocks prose while volume detail is partial", async ({ page }) 
   });
 
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
-  await expect(page.getByLabel("下一章准备状态")).toContainText("本卷细纲只完成了一部分");
+  await expect(page.getByLabel("下一章准备状态")).toContainText("请先补完第 1–60 章的细纲。");
   await expect(page.getByRole("button", { name: "生成下一章" })).toBeDisabled();
   await expect(page.getByRole("link", { name: "继续生成本卷细纲" })).toBeVisible();
 });
@@ -1176,9 +1179,22 @@ test("write page does not start prose when volume workflow cannot be read", asyn
   });
 
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
-  await expect(page.getByLabel("下一章准备状态")).toContainText("卷纲状态读取失败");
+  await expect(page.getByLabel("下一章准备状态")).toContainText("大纲状态暂时无法读取，请稍后重试或查看运行记录。");
   await expect(page.getByRole("button", { name: "生成下一章" })).toBeDisabled();
   expect(generationCalls).toBe(0);
+});
+
+test("confirmed chapter is the default even when older candidates remain", async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, "confirmed-before-old-candidate");
+  const oldCandidate = pendingCandidate(fixture.projectId, 1, "OLD_PENDING_CANDIDATE");
+  await routeCandidateLifecycle(page, fixture.encodedId, { current: oldCandidate });
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
+  await expect(page.getByText("已确认正文", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("候选稿")).toHaveCount(0);
+  await expect(page.getByText("OLD_PENDING_CANDIDATE", { exact: true })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByText("已确认正文", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("候选稿")).toHaveCount(0);
 });
 
 test("new chapter candidate stays attached to its own chapter", async ({ page }) => {
@@ -1200,12 +1216,43 @@ test("new chapter candidate stays attached to its own chapter", async ({ page })
 
   await expect(page.getByLabel("候选稿")).toHaveCount(0);
   const savedNotice = page.getByLabel("下一章候选稿已保留");
-  await expect(savedNotice).toContainText("第 2 章候选稿已经生成并保留");
-  await savedNotice.getByRole("link", { name: "查看第 2 章候选稿" }).click();
+  await expect(savedNotice).toContainText("第 2 章候选稿已准备好");
+  await savedNotice.getByRole("link", { name: "前往审阅" }).click();
 
   await expect(page).toHaveURL(/write\?chapter=2/);
   await expect(page.getByLabel("候选稿")).toContainText("CHAPTER_TWO_CANDIDATE");
   await expect(page.getByText(/章节加载失败/)).toHaveCount(0);
+});
+
+test("length-stopped production opens its retained draft and cannot force submit", async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, "length-stopped-production");
+  const candidate = pendingCandidate(fixture.projectId, 2, "稿".repeat(4501));
+  candidate.quality_report = {
+    ok: false,
+    issues: ["chapter.length_too_long"],
+    length_review: { pass: false, acceptance_pass: false, body_chars: 4501, min_chars: 4200, hard_min_chars: 3800, max_chars: 4500, hard_max_chars: 4500, issues: [], acceptance_issues: [] },
+  };
+  let confirmations = 0;
+  await routeCandidateLifecycle(page, fixture.encodedId, { current: candidate }, () => { confirmations += 1; });
+  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/current`, async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+      schema_version: "continuous-generation-job/v1", job_id: "length-stopped", project_id: fixture.projectId,
+      story_id: fixture.projectId, status: "stopped", phase: "confirming", requested_count: 5,
+      completed_count: 0, start_chapter: 2, current_chapter: 2, completed_chapters: [], review_warnings: [],
+      candidate_id: candidate.candidate_id, stop_requested: false,
+      progress: "第2章字数未达标，候选稿已保留，请修订后继续", stop_reason: "candidate_length_revision_required",
+      error: "generate_length_failed:body_chars 4501 > 4500", created_at: "", updated_at: "",
+    }) });
+  });
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
+  await expect(page).toHaveURL(/write\?chapter=2/);
+  const panel = page.getByLabel("候选稿");
+  await expect(panel).toContainText("字数未达标，修订后才能提交");
+  await expect(panel).toContainText("硬性范围3800—4500字");
+  await expect(panel.getByRole("button", { name: "确认提交", exact: true })).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "仍然采用", exact: true })).toHaveCount(0);
+  expect(confirmations).toBe(0);
+  expect(fixture.story.current_chapter).toBe(1);
 });
 
 type CandidateRouteState = { current: CandidateDraft | null };
@@ -1677,57 +1724,6 @@ test("projects page creates a blank file novel", async ({ page }) => {
   expect(requests).toEqual([{ mode: "blank", title: "照夜行", novel_type_id: "xuanhuan", idea: "" }]);
 });
 
-test("empty file novel can generate its first chapter", async ({ page }) => {
-  const fixture = await routeCurrentFileProject(page, "empty-first-chapter", { chapterCount: 0 });
-  const candidateState: CandidateRouteState = { current: null };
-  await routeCandidateLifecycle(page, fixture.encodedId, candidateState);
-  let generationStarted = false;
-  await page.route(`**/file-projects/${fixture.encodedId}/writing-packet**`, async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ chapter_direction_options: { options: [], recommended_id: "" } }) });
-  });
-  await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async (route) => {
-    generationStarted = true;
-    candidateState.current = pendingCandidate(fixture.projectId, 1, "FIRST_CHAPTER_CANDIDATE");
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        job_id: "job-first-chapter", story_id: fixture.projectId, status: "completed", progress: "已完成",
-        steps: [], chapter_number: 1, error: "", created_at: "", updated_at: "",
-      }),
-    });
-  });
-
-  await page.goto(`/projects/${fixture.encodedId}/write`);
-  const generateButton = page.getByRole("button", { name: "生成第一章", exact: true });
-  await expect(generateButton).toBeVisible();
-  await generateButton.click();
-
-  await expect.poll(() => generationStarted).toBe(true);
-  await expect(page.getByLabel("候选稿")).toBeVisible();
-  await page.getByRole("button", { name: "确认提交" }).click();
-  await expect(page).toHaveURL(new RegExp(`/write\\?chapter=1$`));
-});
-
-test("candidate with review warnings can still be accepted explicitly", async ({ page }) => {
-  const fixture = await routeCurrentFileProject(page, "force-accept-candidate");
-  const candidateState: CandidateRouteState = {
-    current: {
-      ...pendingCandidate(fixture.projectId, 1, "REVIEW_WARNING_CANDIDATE"),
-      quality_report: { ok: false, issues: ["body_too_long"] },
-    },
-  };
-  let confirmUrl = "";
-  await routeCandidateLifecycle(page, fixture.encodedId, candidateState, (_candidate, requestUrl) => {
-    confirmUrl = requestUrl;
-  });
-
-  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
-  await page.getByRole("button", { name: "仍然采用" }).click();
-
-  await expect.poll(() => confirmUrl).toContain("force=true");
-});
-
 test("file novel world page completes setup and links to first chapter", async ({ page }) => {
   const fixture = await routeCurrentFileProject(page, "opening-world", { chapterCount: 0 });
   let enrichCalls = 0;
@@ -1777,6 +1773,9 @@ test("world enrichment waits for the backend long-running job", async ({ page })
     updated_at: "",
   };
   let polls = 0;
+  await page.route(`**/file-projects/${fixture.encodedId}/world-build-jobs/current`, async (route) => {
+    await route.fulfill({ status: 404, body: "" });
+  });
   await page.route(`**/file-projects/${fixture.encodedId}/world-build-jobs`, async (route) => {
     fixture.project.world_summary = "补全后的世界摘要";
     fixture.project.pipeline_stage = "environment_ready";
@@ -1805,7 +1804,7 @@ test("world enrichment waits for the backend long-running job", async ({ page })
 
   // The page keeps polling the job until it reaches a terminal state
   // instead of assuming the first response is finished.
-  await expect(page.getByText("世界观已补全，可以继续检查或直接开始写作。", { exact: true })).toBeVisible();
+  await expect(page.getByText("世界观已补全，可以继续检查或直接开始写作。", { exact: true })).toBeVisible({ timeout: 15_000 });
   expect(polls).toBeGreaterThanOrEqual(2);
 });
 
@@ -2209,209 +2208,6 @@ test("project overview foregrounds writing status and recent chapter history", a
   expect(calls.filter((path) => path.includes("/chapters/"))).toHaveLength(0);
 });
 
-test("write page shows current progress and core writing actions", async ({ page }) => {
-  const { encodedId } = await routeCurrentFileProject(page, "write-actions", { bodyCharsByChapter: { 1: 9876 } });
-  await page.goto(`/projects/${encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
-
-  await expect(page.getByRole("heading", { name: "章节：第 1 章" })).toBeVisible();
-  await expect(page.getByLabel("章节目录")).toContainText("1 章");
-  await expect(page.getByLabel("章节目录")).toContainText("9876 字");
-  await expect(page.getByRole("button", { name: "生成下一章" })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "扩写本章" })).toBeEnabled();
-  await expect(page.getByRole("button", { name: "重新生成本章" })).toBeEnabled();
-});
-
-test("write page exposes continuous production and starts the selected batch", async ({ page }) => {
-  const fixture = await routeCurrentFileProject(page, "continuous-write-actions");
-  await page.route(`**/file-projects/${fixture.encodedId}/outline/volume-workflow**`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        schema_version: "volume-workflow/v1",
-        target_chapter: 2,
-        status: "detail_complete",
-        detail_status: "detail_complete",
-        next_action: "generate_next_chapter",
-        volume_id: "volume-1",
-        volume_range: [1, 60],
-      }),
-    });
-  });
-  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/current`, async (route) => {
-    await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ detail: "continuous_generation_job_not_found" }) });
-  });
-  let requestPayload: Record<string, unknown> | null = null;
-  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs`, async (route) => {
-    requestPayload = route.request().postDataJSON() as Record<string, unknown>;
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        schema_version: "continuous-generation-job/v1",
-        job_id: "continuous-write-actions",
-        project_id: fixture.projectId,
-        story_id: fixture.projectId,
-        status: "queued",
-        phase: "queued",
-        requested_count: 10,
-        completed_count: 0,
-        start_chapter: 2,
-        current_chapter: 1,
-        completed_chapters: [],
-        review_warnings: [],
-        candidate_id: "",
-        stop_requested: false,
-        progress: "连续生成已排队",
-        stop_reason: "",
-        error: "",
-        created_at: "",
-        updated_at: "",
-      }),
-    });
-  });
-  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/continuous-write-actions`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        schema_version: "continuous-generation-job/v1",
-        job_id: "continuous-write-actions",
-        project_id: fixture.projectId,
-        story_id: fixture.projectId,
-        status: "queued",
-        phase: "queued",
-        requested_count: 10,
-        completed_count: 0,
-        start_chapter: 2,
-        current_chapter: 1,
-        completed_chapters: [],
-        review_warnings: [],
-        candidate_id: "",
-        stop_requested: false,
-        progress: "连续生成已排队",
-        stop_reason: "",
-        error: "",
-        created_at: "",
-        updated_at: "",
-      }),
-    });
-  });
-
-  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
-  const panel = page.getByLabel("连续生产");
-  await expect(panel).toBeVisible();
-  await expect(panel.getByRole("button", { name: "开始连续生产" })).toBeEnabled();
-  await panel.getByLabel("连续生成章数").selectOption("10");
-  const startButton = panel.getByRole("button", { name: "开始连续生产" });
-  await expect(startButton).toBeEnabled();
-  await startButton.click();
-
-  await expect.poll(() => requestPayload).toEqual({ count: 10 });
-  await expect(panel).toContainText("连续生成已排队");
-  await expect(panel).toContainText("计划生成 10 章");
-});
-
-test("active continuous production restores after reload and blocks competing actions", async ({ page }) => {
-  const fixture = await routeCurrentFileProject(page, "continuous-write-active");
-  await page.route(`**/file-projects/${fixture.encodedId}/outline/volume-workflow**`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        schema_version: "volume-workflow/v1",
-        target_chapter: 2,
-        status: "detail_complete",
-        detail_status: "detail_complete",
-        next_action: "generate_next_chapter",
-        volume_id: "volume-1",
-        volume_range: [1, 60],
-      }),
-    });
-  });
-  const activeJob = {
-    schema_version: "continuous-generation-job/v1",
-    job_id: "continuous-write-active",
-    project_id: fixture.projectId,
-    story_id: fixture.projectId,
-    status: "running",
-    phase: "generating",
-    requested_count: 5,
-    completed_count: 2,
-    start_chapter: 2,
-    current_chapter: 4,
-    completed_chapters: [2, 3],
-    review_warnings: [],
-    candidate_id: "",
-    stop_requested: false,
-    progress: "正在生成第 4 章",
-    stop_reason: "",
-    error: "",
-    created_at: "",
-    updated_at: "",
-  };
-  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/current`, async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(activeJob) });
-  });
-  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/continuous-write-active`, async (route) => {
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(activeJob) });
-  });
-  await page.route(`**/file-projects/${fixture.encodedId}/continuous-generation-jobs/continuous-write-active/stop`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({ ...activeJob, status: "stopping", stop_requested: true, progress: "当前章节完成后停止" }),
-    });
-  });
-
-  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
-  const panel = page.getByLabel("连续生产");
-  await expect(panel).toContainText("已完成 2/5 章");
-  await expect(panel).toContainText("正在生成第 4 章");
-  await expect(panel.getByRole("button", { name: "停止连续生产" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "生成下一章" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "扩写本章" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "重新生成本章" })).toBeDisabled();
-
-  await panel.getByRole("button", { name: "停止连续生产" }).click();
-  await expect(panel).toContainText("当前章节完成后停止");
-});
-
-test("short confirmed chapter can be expanded manually into a candidate", async ({ page }) => {
-  const fixture = await routeCurrentFileProject(page, "manual-expand-button");
-  fixture.story.history[0].body = "短正文。".repeat(100);
-  const candidateState: CandidateRouteState = { current: null };
-  await routeCandidateLifecycle(page, fixture.encodedId, candidateState);
-  let requestPayload: Record<string, unknown> | null = null;
-  await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async (route) => {
-    requestPayload = route.request().postDataJSON() as Record<string, unknown>;
-    candidateState.current = pendingCandidate(fixture.projectId, 1, "扩写后的候选正文。".repeat(300));
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        job_id: "job-manual-expand",
-        story_id: fixture.projectId,
-        status: "completed",
-        progress: "扩写完成",
-        steps: [],
-        chapter_number: 1,
-        error: "",
-        created_at: "",
-        updated_at: "",
-      }),
-    });
-  });
-
-  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
-  const expandButton = page.getByRole("button", { name: "扩写本章" });
-  await expect(expandButton).toBeEnabled();
-  await expandButton.click();
-
-  await expect.poll(() => requestPayload).toEqual({ chapter_number: 1, operation: "expand" });
-  await expect(page.getByLabel("候选稿")).toContainText("扩写后的候选正文");
-});
-
 test("world snapshot displays Chinese labels instead of internal field names", async ({ page }) => {
   const fixture = await routeCurrentFileProject(page, "world-snapshot-labels");
   fixture.overview.world_snapshot = {
@@ -2422,6 +2218,7 @@ test("world snapshot displays Chinese labels instead of internal field names", a
 
   await page.goto(`/projects/${fixture.encodedId}/sim`);
 
+  await page.getByRole("navigation", { name: "世界状态分类" }).getByRole("button", { name: /最新世界快照/ }).click();
   await expect(page.getByText("当前阶段: 查清打印机预告事故的规律", { exact: true })).toBeVisible();
   await expect(page.getByText("当前焦点: 找到第二张预告单对应的人", { exact: true })).toBeVisible();
   await expect(page.getByText("时间状态: 当前场景时间: 第一章章末", { exact: true })).toBeVisible();
@@ -2506,7 +2303,7 @@ test("write page copies the current chapter title and body", async ({ page }) =>
   expect(copiedText).toBe(`第 1 章 ${currentChapter.chapter_title}\n\n${currentChapter.body}`);
 });
 
-test("narrow write page keeps the reader reachable below a long directory", async ({ page }) => {
+test("narrow write page keeps the reader below the directory without body auto-scroll", async ({ page }) => {
   await page.setViewportSize({ width: 667, height: 882 });
   const fixture = await routeCurrentFileProject(page, "narrow-reader", { chapterCount: 80 });
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
@@ -2515,17 +2312,117 @@ test("narrow write page keeps the reader reachable below a long directory", asyn
   await expect(chapterList).toBeVisible();
   const listDimensions = await chapterList.evaluate((element) => ({
     clientHeight: element.clientHeight,
-    scrollHeight: element.scrollHeight,
+    clientWidth: element.clientWidth,
+    scrollWidth: element.scrollWidth,
   }));
-  expect(listDimensions.clientHeight).toBeLessThanOrEqual(440);
-  expect(listDimensions.scrollHeight).toBeGreaterThan(listDimensions.clientHeight);
+  expect(listDimensions.clientHeight).toBeLessThanOrEqual(180);
+  expect(listDimensions.scrollWidth).toBeGreaterThan(listDimensions.clientWidth);
 
-  await page.locator(`a[href="/projects/${fixture.encodedId}/write?chapter=2#chapter-reader"]`).click();
-  await expect(page).toHaveURL(`/projects/${fixture.encodedId}/write?chapter=2#chapter-reader`);
-  await expect(page.getByRole("heading", { name: "章节：第 2 章" })).toBeVisible();
+  const pageScrollTop = await page.evaluate(() => document.scrollingElement?.scrollTop ?? 0);
+  await page.locator(`a[href="/projects/${fixture.encodedId}/write?chapter=2"]`).click();
+  await expect(page).toHaveURL(`/projects/${fixture.encodedId}/write?chapter=2`);
+  await expect(page.getByRole("heading", { name: "第 2 章", exact: true })).toBeVisible();
   const readerTop = await page.locator("#chapter-reader").evaluate((element) => element.getBoundingClientRect().top);
   expect(readerTop).toBeGreaterThanOrEqual(0);
-  expect(readerTop).toBeLessThan(882);
+  expect(await page.evaluate(() => document.scrollingElement?.scrollTop ?? 0)).toBe(pageScrollTop);
+});
+
+test("chapter directory keeps the opened chapter visible without moving the reader", async ({ page }) => {
+  await page.setViewportSize({ width: 667, height: 882 });
+  const fixture = await routeCurrentFileProject(page, "chapter-directory-selection", { chapterCount: 160 });
+  const directory = page.locator(".ws-chapter-index .ws-chapter-list");
+
+  const readDirectoryState = (chapterNumber: number) => directory.evaluate((element, selectedChapter) => {
+    const active = element.querySelector<HTMLElement>(`[data-chapter-number="${selectedChapter}"]`);
+    const containerBounds = element.getBoundingClientRect();
+    const activeBounds = active?.getBoundingClientRect();
+    return {
+      activeVisible: Boolean(
+        activeBounds
+          && activeBounds.top >= containerBounds.top
+          && activeBounds.bottom <= containerBounds.bottom
+          && activeBounds.left >= containerBounds.left
+          && activeBounds.right <= containerBounds.right + 1,
+      ),
+      activeHighlighted: active?.classList.contains("ws-chapter-list__item--active") ?? false,
+      scrollTop: element.scrollTop,
+      scrollLeft: element.scrollLeft,
+      pageScrollTop: document.scrollingElement?.scrollTop ?? 0,
+    };
+  }, chapterNumber);
+
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
+  await expect(directory).toBeVisible();
+  await expect.poll(async () => (await readDirectoryState(1)).activeVisible).toBe(true);
+  const chapterOneState = await readDirectoryState(1);
+  expect(chapterOneState.activeHighlighted).toBe(true);
+  expect(chapterOneState.scrollLeft).toBeGreaterThan(0);
+  expect(chapterOneState.pageScrollTop).toBe(0);
+
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=160`, { waitUntil: "domcontentloaded" });
+  await expect.poll(async () => directory.locator("[data-chapter-number=\"160\"]").isVisible()).toBe(true);
+  expect((await readDirectoryState(160)).activeHighlighted).toBe(true);
+  const latestChapterState = await directory.evaluate((element) => ({
+    scrollTop: element.scrollTop,
+    scrollLeft: element.scrollLeft,
+    pageScrollTop: document.scrollingElement?.scrollTop ?? 0,
+  }));
+  expect(latestChapterState.scrollLeft).toBe(0);
+  expect(latestChapterState.pageScrollTop).toBe(0);
+
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=120`, { waitUntil: "domcontentloaded" });
+  await expect.poll(async () => (await readDirectoryState(120)).activeVisible).toBe(true);
+  await directory.evaluate((element) => {
+    element.scrollLeft = Math.min(element.scrollWidth - element.clientWidth, element.scrollLeft + 24);
+  });
+  const visibleChapterScrollTop = await directory.evaluate((element) => element.scrollLeft);
+  await page.getByPlaceholder("标题、章节号、摘要").fill("铜牌余波");
+  await expect.poll(async () => (await readDirectoryState(120)).activeVisible).toBe(true);
+  expect(await directory.evaluate((element) => element.scrollLeft)).toBe(visibleChapterScrollTop);
+
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=160`, { waitUntil: "domcontentloaded" });
+  await page.getByPlaceholder("标题、章节号、摘要").fill("铜牌余波 120");
+  await page.getByRole("link", { name: /第 120 章/ }).click();
+  await expect(page).toHaveURL(`/projects/${fixture.encodedId}/write?chapter=120`);
+  await expect.poll(async () => directory.locator("[data-chapter-number=\"120\"]").isVisible()).toBe(true);
+  expect((await readDirectoryState(120)).activeHighlighted).toBe(true);
+});
+
+test("wide chapter directory scrolls inside the directory and restores the last opened chapter", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const fixture = await routeCurrentFileProject(page, "wide-chapter-directory", { chapterCount: 160 });
+  const directory = page.locator(".ws-chapter-index .ws-chapter-list");
+
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("heading", { name: "第 1 章", exact: true })).toBeVisible();
+  const chapterOneState = await directory.evaluate((element) => {
+    const active = element.querySelector<HTMLElement>('[data-chapter-number="1"]');
+    const containerBounds = element.getBoundingClientRect();
+    const activeBounds = active?.getBoundingClientRect();
+    return {
+      scrollable: element.scrollHeight > element.clientHeight,
+      activeVisible: Boolean(
+        activeBounds
+          && activeBounds.top >= containerBounds.top
+          && activeBounds.bottom <= containerBounds.bottom,
+      ),
+      activeHighlighted: active?.classList.contains("ws-chapter-list__item--active") ?? false,
+      scrollTop: element.scrollTop,
+      pageScrollTop: document.scrollingElement?.scrollTop ?? 0,
+    };
+  });
+  expect(chapterOneState.scrollable).toBe(true);
+  expect(chapterOneState.activeVisible).toBe(true);
+  expect(chapterOneState.activeHighlighted).toBe(true);
+  expect(chapterOneState.scrollTop).toBeGreaterThan(0);
+  expect(chapterOneState.pageScrollTop).toBe(0);
+
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=120`, { waitUntil: "domcontentloaded" });
+  await expect(page.getByRole("heading", { name: "第 120 章", exact: true })).toBeVisible();
+  await page.goto(`/projects/${fixture.encodedId}/chapters`, { waitUntil: "domcontentloaded" });
+  await expect(page).toHaveURL(new RegExp(`/projects/${fixture.encodedId}/write$`));
+  await expect(page.getByRole("heading", { name: "第 120 章", exact: true })).toBeVisible();
+  await expect(directory.locator('[data-chapter-number="120"]')).toHaveClass(/ws-chapter-list__item--active/);
 });
 
 test("file workspace loads overview and one chapter without requesting the full story", async ({ page }) => {
@@ -2533,7 +2430,7 @@ test("file workspace loads overview and one chapter without requesting the full 
   const { encodedId } = await routeCurrentFileProject(page, "lazy-file-story", { calls });
 
   await page.goto(`/projects/${encodedId}/write?chapter=1`);
-  await expect(page.getByRole("heading", { name: "章节：第 1 章" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "第 1 章", exact: true })).toBeVisible();
 
   expect(calls).toContain("/file-stories/file%3Alazy-file-story/overview");
   expect(calls).toContain("/file-stories/file%3Alazy-file-story/chapters/1");
@@ -2568,7 +2465,7 @@ test("write directory retains the visible body while the next chapter loads", as
   await chapterRequested;
   await expect(page.getByText("林照在灰狼坡发现了一枚刻着商会印记的旧铜牌。", { exact: true })).toBeVisible();
   releaseChapterDetail();
-  await expect(page.getByRole("heading", { name: "章节：第 2 章" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "第 2 章", exact: true })).toBeVisible();
   await expect(page.getByText("第 2 章正文，只属于当前选择。")).toBeVisible();
   await expect(page.getByText("林照在灰狼坡发现了一枚刻着商会印记的旧铜牌。", { exact: true })).toHaveCount(0);
   expect(calls.filter((path) => path.endsWith("/chapters/1"))).toHaveLength(1);
@@ -2816,7 +2713,7 @@ test("manual shuangwen review does not leak a completed request across chapters"
   await page.goto(`/projects/${fixture.encodedId}/review?chapter=1`);
   await page.getByRole("button", { name: "运行爽文检查" }).click();
   await page.getByRole("link", { name: /第 2 章/ }).click();
-  await expect(page.getByText("审稿：第 2 章", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "审稿：第 2 章", exact: true })).toBeVisible();
   await expect(page.getByTestId("shuangwen-review").getByText("尚未执行爽文检查", { exact: true })).toBeVisible();
   releaseReview();
 
@@ -3096,6 +2993,9 @@ test("file project outline edits three levels and runs outline generation", asyn
       }),
     });
   });
+  await page.route("**/file-projects/file%3Aoutline-fixture/outline/ending-audit", async (route) => {
+    await route.fulfill({ json: { schema_version: "ending-audit/v1", version: "fixture", items: [], pending_count: 0 } });
+  });
   await page.route("**/file-projects/file%3Aoutline-fixture/outline/volume-workflow?target_chapter=21", async (route) => {
     await route.fulfill({
       status: 200,
@@ -3231,7 +3131,7 @@ test("file project outline edits three levels and runs outline generation", asyn
   await page.getByLabel("收束路线").fill("");
   await page.getByRole("tab", { name: "总纲", exact: true }).click();
   await expect(page.getByRole("radio", { name: "收束" })).toBeDisabled();
-  await expect(page.getByText("请先填写当前阶段的收束路线。", { exact: true })).toBeVisible();
+  await expect(page.getByText("先填写上面的收束路线，就可以选择收束。", { exact: true })).toBeVisible();
   await page.getByLabel("核心完结章数").fill("");
   await page.getByRole("button", { name: "保存大纲" }).click();
   await expect(page.getByText("请输入有效的核心完结章数和最大扩展章数。", { exact: true })).toBeVisible();
@@ -3240,10 +3140,10 @@ test("file project outline edits three levels and runs outline generation", asyn
   await page.getByRole("tab", { name: "阶段大纲", exact: true }).click();
   await page.getByLabel("收束路线").fill("回收旧名册并转入最终审判。");
   await page.getByRole("tab", { name: "章节大纲", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "待写章节细纲" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "当前卷待写细纲" })).toBeVisible();
   await expect(page.getByText("第 21 章 · 旧名册缺页", { exact: true })).toBeVisible();
   await expect(page.getByText("找到旧名册缺失的一页", { exact: true })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "已完成章节记录" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "其他章级记录" })).toBeVisible();
   await expect(page.getByLabel("暂定标题").first()).toHaveValue("守炉");
   await page.getByRole("button", { name: "保存大纲" }).click();
 
@@ -3260,7 +3160,7 @@ test("file project outline edits three levels and runs outline generation", asyn
   expect(savedBody).not.toHaveProperty("source");
 
   await page.getByLabel("本次生成补充要求").fill("阶段对手必须有现实利益");
-  await page.getByRole("button", { name: "重新生成" }).click();
+  await page.getByRole("button", { name: "重新规划全书大纲", exact: true }).click();
   await expect.poll(() => generationBody).toEqual({ mode: "regenerate", guidance: "阶段对手必须有现实利益" });
   await expect(page.getByLabel("本次生成补充要求")).toHaveValue("");
   await expect(page.getByLabel("大纲生成步骤")).toContainText("总纲与阶段大纲");
@@ -3375,7 +3275,7 @@ test("concrete character card shows and saves factual profile fields", async ({ 
 
   await page.goto("/projects/file%3Acharacter-fixture/characters");
   await expect(page.getByText("19岁", { exact: true })).toBeVisible();
-  await expect(page.getByText("守祠人之子", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("稳定档案").getByText("守祠人之子", { exact: true })).toBeVisible();
   await expect(page.getByText("会被逐出祖祠并失去线索", { exact: true })).toBeVisible();
   await expect(page.getByText("这炉子昨夜还好好的，谁动过，查值夜册就知道。", { exact: true })).toBeVisible();
   await expect(page.getByTestId("character-card-protagonist").getByText(/赵衡：管事与杂役/)).toBeVisible();
@@ -3448,6 +3348,7 @@ test("character workspace groups roles and keeps non-protagonist cards compact u
   await expect(page.locator(".ws-character-group__head span")).toHaveText(["1 人", "1 人", "1 人"]);
   await expect(supporting).toContainText("配角 · 盟友");
   await expect(minor).toContainText("次要角色 · 资源联系人");
+
   await expect(protagonist.getByRole("heading", { level: 3 })).toHaveText(["基本身份", "性格与动机", "当前剧情"]);
   await expect(page.getByRole("heading", { name: "主角" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "配角" })).toBeVisible();
@@ -3461,54 +3362,59 @@ test("character workspace groups roles and keeps non-protagonist cards compact u
   await expect(supporting.getByText("人物弧光", { exact: true })).toHaveCount(0);
   await expect(minor.getByText("成长经历", { exact: true })).toHaveCount(0);
   await page.getByLabel("搜索人物").fill("巡夜");
-  await page.getByLabel("角色分类筛选").selectOption("supporting");
-  await page.getByLabel("叙事功能筛选").selectOption("ally");
+  await page.getByLabel("角色分类筛选", { exact: true }).selectOption("supporting");
+  await page.getByLabel("叙事功能").selectOption("ally");
   await expect(page.getByText("周满", { exact: true })).toBeVisible();
   await expect(page.getByText("刘婶", { exact: true })).toHaveCount(0);
   await page.getByLabel("搜索人物").fill("周满");
   await expect(supporting).toBeVisible();
   await page.getByLabel("搜索人物").fill("巡夜人");
   await expect(supporting).toBeVisible();
-  await page.getByLabel("叙事功能筛选").selectOption("resource_contact");
+  await page.getByLabel("叙事功能").selectOption("resource_contact");
   await expect(page.getByText("当前筛选没有匹配的角色卡。")).toBeVisible();
-  await page.getByLabel("叙事功能筛选").selectOption("all");
+  await page.getByLabel("叙事功能").selectOption("all");
   await page.getByLabel("搜索人物").fill("");
-  await page.getByLabel("角色分类筛选").selectOption("minor");
+  await page.getByLabel("角色分类筛选", { exact: true }).selectOption("minor");
   await expect(page.getByText("刘婶", { exact: true })).toBeVisible();
   await expect(page.getByText("周满", { exact: true })).toHaveCount(0);
   await page.setViewportSize({ width: 360, height: 780 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 });
 
-test("character workspace keeps explicit taxonomy ahead of legacy fallbacks", async ({ page }) => {
-  const fixture = await routeCurrentFileProject(page, "character-taxonomy-conflicts");
+test("character hierarchy respects explicit taxonomy and preserves compact editing and completion", async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, "character-hierarchy");
   const characters = [
-    { name: "显式主角", importance: "major", narrative_function: "protagonist", character_tier: "minor" },
-    { name: "显式重要", importance: "major", narrative_function: "ally", role: "core", character_tier: "protagonist" },
-    { name: "旧主角", character_tier: "protagonist", role: "npc" },
-    { name: "重要级别不应当叙事功能", character_tier: "supporting", importance: "minor" },
-    { name: "未知功能", importance: "minor", narrative_function: "unknown_function", character_tier: "rival" },
+    { name: "路人甲", importance: "minor", narrative_function: "other" },
+    { name: "旧配角", character_tier: "supporting" },
+    { name: "未知客", importance: "future_class", character_tier: "core", narrative_function: "unknown_function" },
+    { name: "阶段敌", importance: "major", narrative_function: "stage_antagonist" },
+    { name: "核心敌", importance: "core", narrative_function: "long_term_antagonist", character_tier: "protagonist" },
+    { name: "新主角", importance: "core", narrative_function: "protagonist" },
+    { name: "老导师", character_tier: "mentor" },
   ].map((entry) => ({ ...entry, profile_status: "ready", profile_completeness: 0.75 }));
   Object.assign(fixture.project, { character_profiles: characters });
   Object.assign(fixture.overview, { characters });
-
+  let completionCalls = 0;
+  await page.route("**/characters/**/complete-portrait", async (route) => {
+    completionCalls += 1;
+    await route.fulfill({ json: characters[0] });
+  });
   await page.goto(`/projects/${fixture.encodedId}/characters`);
   const groups = page.locator(".ws-character-group");
-  await expect(groups.locator(".ws-character-group__head h3")).toHaveText(["主角", "重要角色", "次要角色"]);
-  await expect(groups.locator(".ws-character-group__head span")).toHaveText(["2 人", "1 人", "2 人"]);
-  await expect(groups.nth(0)).toContainText("显式主角");
-  await expect(groups.nth(0)).toContainText("旧主角");
-  await expect(groups.nth(1)).toContainText("显式重要");
-  await expect(groups.nth(2)).toContainText("重要级别不应当叙事功能");
-  await expect(groups.nth(2)).toContainText("未知功能");
-  await expect(groups.nth(1)).not.toContainText("显式主角");
-
-  const narrativeFilter = page.getByLabel("叙事功能筛选");
-  await expect(narrativeFilter.locator("option")).toHaveText(["全部功能", "盟友", "其他", "主角"]);
-  await narrativeFilter.selectOption("other");
-  await expect(page.getByText("重要级别不应当叙事功能", { exact: true })).toBeVisible();
-  await expect(page.getByText("未知功能", { exact: true })).toBeVisible();
-  await expect(page.getByText("旧主角", { exact: true })).toHaveCount(0);
+  await expect(groups.locator(".ws-character-group__head h3")).toHaveText(["主角", "核心角色", "重要角色", "配角", "次要角色", "其他角色"]);
+  await expect(groups.locator(".ws-character-group__head span")).toHaveText(["1 人", "1 人", "2 人", "1 人", "1 人", "1 人"]);
+  await expect(groups.nth(0).getByRole("heading", { name: "新主角", exact: true })).toBeVisible();
+  await expect(groups.nth(1).getByRole("heading", { name: "核心敌", exact: true })).toBeVisible();
+  await expect(groups.nth(1)).not.toContainText("新主角");
+  const minor = groups.nth(4);
+  await expect(minor).toContainText("已就绪 · 完整度 75%");
+  await expect(groups).not.toContainText(["protagonist", "long_term_antagonist", "stage_antagonist", "supporting", "ready", "unknown_function"]);
+  await minor.getByRole("button", { name: "编辑", exact: true }).click();
+  await expect(minor.getByRole("button", { name: "保存角色卡" })).toBeVisible();
+  await minor.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(minor.getByRole("button", { name: "查看详情" })).toHaveAttribute("aria-expanded", "false");
+  await minor.getByRole("button", { name: "补全基础侧写" }).click();
+  await expect.poll(() => completionCalls).toBe(1);
 });
 
 test("relationship workspace defaults to protagonist and saves the canonical graph", async ({ page }) => {
@@ -3554,6 +3460,7 @@ test("relationship workspace defaults to protagonist and saves the canonical gra
   await page.goto("/projects/file%3Arelationship-fixture/relationships");
 
   await expect(page.getByRole("heading", { name: "人物关系" })).toBeVisible();
+  await page.getByRole("group", { name: "项目", exact: true }).locator("summary").click();
   await expect(page.getByRole("link", { name: "项目设置" })).toHaveAttribute(
     "href",
     "/projects/file%3Arelationship-fixture/settings",
@@ -3605,8 +3512,9 @@ test("existing novel continuation exposes a browsable source panel", async ({ pa
 });
 
 for (const generationCase of [
-  { name: "uses completed job chapter", jobChapter: 3, expectedChapter: 3 },
-  { name: "falls back to precomputed next chapter", jobChapter: null, expectedChapter: 2 },
+  { name: "uses completed job chapter", jobChapter: 3, expectedChapter: 3, requestedChapter: 1 },
+  { name: "falls back to precomputed next chapter", jobChapter: null, expectedChapter: 2, requestedChapter: 1 },
+  { name: "starts unwritten chapter from outline link", jobChapter: 2, expectedChapter: 2, requestedChapter: 2 },
 ]) {
   test(`generated chapter ${generationCase.name} and refreshes lazy data`, async ({ page }) => {
     const calls: string[] = [];
@@ -3657,19 +3565,224 @@ for (const generationCase of [
       });
     });
 
-    await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`);
-    await expect(page.locator(".ws-reader__body")).toContainText("商会印记的旧铜牌");
-    await page.getByRole("button", { name: "生成下一章" }).click();
+    await page.goto(`/projects/${fixture.encodedId}/write?chapter=${generationCase.requestedChapter}`);
+    if (generationCase.requestedChapter === 2) {
+      await expect(page.locator("#chapter-reader")).toContainText("章待写");
+      await expect(page.locator("#chapter-reader")).not.toContainText("章节加载失败");
+      await page.getByRole("button", { name: "生成第2章", exact: true }).click();
+    } else {
+      await expect(page.locator(".ws-reader__body")).toContainText("商会印记的旧铜牌");
+      await page.getByRole("button", { name: "生成下一章" }).click();
+    }
 
     await expect(page).toHaveURL(new RegExp(`chapter=${generationCase.expectedChapter}$`));
     await expect(page.locator(".ws-reader__body")).toContainText(`GENERATED_CHAPTER_${generationCase.expectedChapter}`);
     await expect(page.getByLabel("候选稿")).toHaveCount(0);
     expect(calls.filter((path) => path.endsWith("/overview"))).toHaveLength(2);
     expect(calls.some((path) => /^\/file-stories\/[^/]+$/.test(path))).toBe(false);
-    expect(calls.filter((path) => path.endsWith(`/chapters/${generationCase.expectedChapter}`))).toHaveLength(1);
-    expect(calls.filter((path) => path.endsWith("/chapters/1"))).toHaveLength(1);
+    expect(calls.filter((path) => path.endsWith(`/chapters/${generationCase.expectedChapter}`))).toHaveLength(generationCase.requestedChapter === 2 ? 2 : 1);
+    expect(calls.filter((path) => path.endsWith("/chapters/1"))).toHaveLength(generationCase.requestedChapter === 2 ? 0 : 1);
     expect(calls.filter((path) => path.includes("/chapters/"))).toHaveLength(2);
   });
+}
+
+for (const source of ["confirmed", "candidate"] as const) {
+test(`contextual prose review refreshes ${source} findings without changing prose`, async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, `contextual-review-${source}`);
+  const chapterNumber = source === "candidate" ? 2 : 1;
+  const body = "他把工具箱推回墙边，让门人自己核对压力读数。";
+  const categories = { hard: { label: "硬伤", count: 0 }, dialogue: { label: "对话", count: 0 }, ai_flavor: { label: "AI味", count: 0 }, prose: { label: "正文", count: 0 } };
+  const initial = { ok: true, simplified_review: {
+    pass: true, has_hard_errors: false, total_issues: 0, issues: [], categories,
+    diagnostics: { requires_contextual_prose_review: true, contextual_prose_review_executed: false },
+  } };
+  Object.assign(fixture.story.history[0], { body, quality_report: initial });
+  const candidateState: CandidateRouteState = { current: source === "candidate" ? pendingCandidate(fixture.projectId, chapterNumber, body) : null };
+  if (candidateState.current) candidateState.current.quality_report = initial;
+  await routeCandidateLifecycle(page, fixture.encodedId, candidateState);
+  const requests: unknown[] = [];
+  await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async route => {
+    requests.push(route.request().postDataJSON());
+    const issue = { code: "contextual_prose.test", category: "prose", source: "contextual_prose", severity: "advisory", blocking: false,
+      message: "重复交代动作：前一句已经说明停止抢修，这里重复同一判断，打断门人对原因的追问。", evidence: body, suggestion: "直接回应门人的追问，保留必要术语。" };
+    const updated = { ok: true, issues: [], contextual_prose_review: { executed: true, status: "completed", issues: [issue] }, simplified_review: {
+      status: "needs_revision", pass: true, has_hard_errors: false, total_issues: 1, issues: [issue], categories: { ...categories, prose: { label: "正文", count: 1 } },
+      diagnostics: { requires_contextual_prose_review: true, contextual_prose_review_executed: true, contextual_prose_review_summary: "维修术语合理，存在一处重复表达。" },
+    } };
+    fixture.story.history[0].quality_report = updated;
+    if (candidateState.current) candidateState.current.quality_report = updated;
+    await route.fulfill({ json: { job_id: "contextual-job", status: "completed", chapter_number: chapterNumber, steps: [], progress: "上下文审稿完成" } });
+  });
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=${chapterNumber}`);
+  if (source === "candidate") await expect(page.getByRole("region", { name: "候选稿", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "上下文审稿", exact: true }).click();
+  const explanation = page.getByRole("complementary", { name: "标注问题说明" });
+  await expect(explanation).toContainText("前一句已经说明停止抢修");
+  await expect(explanation).toContainText("直接回应门人的追问，保留必要术语。");
+  const prose = page.getByTestId("annotated-chapter-body");
+  expect((await prose.locator("p").allTextContents()).join("\n\n")).toBe(body);
+  expect(requests).toEqual([{ chapter_number: chapterNumber, operation: "context_review", ...(candidateState.current ? { source_candidate_id: candidateState.current.candidate_id } : {}) }]);
+});
+}
+
+for (const executed of [false, true]) {
+test(`AI flavor review distinguishes execution from zero findings: ${executed}`, async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, `ai-review-execution-${executed}`);
+  const candidate = pendingCandidate(fixture.projectId, 2, "正文保持原样。".repeat(800));
+  candidate.quality_report = { simplified_review: {
+    schema_version: "simplified-review/v1", status: "passed", pass: true, has_hard_errors: false,
+    needs_revision: false, summary: "检查结果", total_issues: 0, issues: [], revision_plan: [],
+    categories: { hard: { label: "硬伤", count: 0 }, dialogue: { label: "对话", count: 0 }, ai_flavor: { label: "AI味", count: 0 }, prose: { label: "正文", count: 0 } },
+    diagnostics: { ai_flavor_check_executed: executed },
+  } };
+  await routeCandidateLifecycle(page, fixture.encodedId, { current: candidate });
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=2`);
+  await page.getByRole("region", { name: "候选稿", exact: true }).getByText("查看候选稿审查", { exact: true }).click();
+  const review = page.getByLabel("候选稿").getByTestId("simplified-review");
+  await expect(review).toContainText(executed ? "AI味 0" : "AI味 未检查");
+  await expect(review).toContainText(executed ? "AI味规则检查已执行" : "AI味专项检查未执行");
+});
+}
+
+for (const annotationSource of ["confirmed", "candidate"] as const) {
+test(`all review findings mark every exact occurrence in ${annotationSource} prose`, async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, `all-review-annotations-${annotationSource}`);
+  const chapterNumber = annotationSource === "candidate" ? 2 : 1;
+  const body = "普通叙述。".repeat(800) + "\n\n此刻他查看数据，记录异常。此刻她核对数据，记下基准。\n\n“波纹细密，一息九颤，收敛。”";
+  const messages = ["AI高频套话进入正文：此刻。", "正文存在解释腔", "后台硬词：基准。", "清单式对白"];
+  const quality = { ok: true,
+    writing_review: { issues: ["chapter.length_above_target"] },
+    prose_style_review: { issues: messages, revision_plan: ["删掉多余套话。", "让动作展示信息。", "核对专业术语。", "让人物自然回应上一句话。"], annotations: [
+      { message: messages[0], quotes: ["此刻"] }, { message: messages[1], quotes: ["数据", "异常"] },
+      { message: messages[2], quotes: ["基准"] }, { message: messages[3], quotes: ["波纹细密，一息九颤，收敛"] },
+    ] },
+    simplified_review: { schema_version: "simplified-review/v1", pass: true, has_hard_errors: false,
+      total_issues: 5, issues: [{ message: messages[0], category: "ai_flavor", severity: "advisory", suggestion: "复核" }],
+      categories: { hard: { label: "硬伤", count: 0 }, dialogue: { label: "对话", count: 1 }, ai_flavor: { label: "AI味", count: 3 }, prose: { label: "正文", count: 1 } },
+    },
+  };
+  const state: CandidateRouteState = { current: null };
+  Object.assign(fixture.story.history[0], { body, quality_report: quality });
+  if (annotationSource === "candidate") {
+    state.current = pendingCandidate(fixture.projectId, chapterNumber, body);
+    state.current.quality_report = quality;
+  }
+  await routeCandidateLifecycle(page, fixture.encodedId, state);
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=${chapterNumber}`);
+  if (annotationSource === "candidate") await expect(page.getByRole("region", { name: "候选稿", exact: true })).toBeVisible();
+  const panel = page.getByRole("region", { name: "正文问题标注" });
+  await expect(panel).toContainText("正文标注 7 处");
+  await expect(panel).toContainText("原文问题 4 项 · 全章问题 1 项 · 待定位 0 项");
+  const prose = page.getByTestId("annotated-chapter-body");
+  await expect(prose.locator("mark")).toHaveCount(7);
+  const explanation = panel.getByRole("complementary", { name: "标注问题说明" });
+  await expect(explanation).toContainText("原文：此刻");
+  await expect(explanation).toContainText("问题：套话命中");
+  await expect(explanation).toContainText("建议：删掉多余套话。");
+  await prose.locator("mark").last().click();
+  await expect(panel).toContainText("第 7 处问题说明");
+  await expect(panel).toContainText("清单式对白");
+  await expect(explanation).toContainText("原文：波纹细密，一息九颤，收敛");
+  await expect(explanation).toContainText("问题：对白像操作清单");
+  await expect(explanation).toContainText("建议：让人物自然回应上一句话。");
+  expect((await prose.locator("p").allTextContents()).join("\n\n")).toBe(body);
+});
+
+test(`review annotations locate issues in ${annotationSource} prose without changing text`, async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, `review-annotations-${annotationSource}`);
+  const chapterNumber = annotationSource === "candidate" ? 2 : 1;
+  const body = "普通叙述。".repeat(1100) + "\n\n" + Array.from({ length: 8 }, (_, index) => `第${index}道阀门如同铁墙。`).join("\n\n");
+  const quality = {
+    ok: false, issues: ["writing_review"], writing_review: { pass: false, blocking: [
+      { code: "style.simile_stacking", message: "正文使用了8处显式比喻，密度过高。" },
+      { code: "chapter.length_too_long", message: "章节字数超限。" },
+    ] },
+    simplified_review: { status: "blocked", pass: false, total_issues: 2, issues: [
+      { category: "prose", message: "正文使用了8处显式比喻，密度过高。", suggestion: "改成直接叙述。" },
+      { category: "hard", message: "章节字数超限。", suggestion: "压缩篇幅。" },
+    ], categories: { hard: { label: "硬伤", count: 1 }, prose: { label: "正文", count: 1 }, dialogue: { label: "对话", count: 0 }, ai_flavor: { label: "AI味", count: 0 } } },
+  };
+  const state: CandidateRouteState = { current: null };
+  Object.assign(fixture.story.history[0], { body, quality_report: quality });
+  if (annotationSource === "candidate") {
+    state.current = pendingCandidate(fixture.projectId, chapterNumber, body);
+    state.current.quality_report = quality;
+  }
+  await routeCandidateLifecycle(page, fixture.encodedId, state);
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=${chapterNumber}`);
+  if (annotationSource === "candidate") await expect(page.getByRole("region", { name: "候选稿", exact: true })).toBeVisible();
+  const panel = page.getByRole("region", { name: "正文问题标注" });
+  await expect(panel).toContainText("正文标注 8 处");
+  await expect(panel).toContainText("全章问题：章节字数超限。");
+  const prose = page.getByTestId("annotated-chapter-body");
+  await expect(prose.locator("mark")).toHaveCount(8);
+  await panel.getByText("查看全部8处原文", { exact: true }).click();
+  const locations = panel.getByRole("list", { name: "全部标注原文" });
+  await expect(locations.getByRole("button")).toHaveCount(8);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
+  await locations.getByRole("button", { name: "定位第8处", exact: true }).click();
+  await expect(panel).toContainText("已定位 8/8 处");
+  await expect(prose.locator('mark[data-active="true"]')).toHaveAttribute("data-review-number", "8");
+  expect((await prose.locator("p").allTextContents()).join("\n\n")).toBe(body);
+  await panel.getByRole("button", { name: "定位问题原文" }).click();
+  await expect(prose.locator('mark[data-active="true"]')).toHaveText("如同");
+  await expect(panel).toContainText("已定位 1/8 处");
+  await panel.getByRole("button", { name: "下一处" }).click();
+  await expect(panel).toContainText("已定位 2/8 处");
+  const headerBox = await page.locator(".ws-page__head").boundingBox();
+  const panelBox = await panel.boundingBox();
+  expect(panelBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height - 1);
+  await panel.getByRole("button", { name: "隐藏标注" }).click();
+  await expect(prose.locator("mark")).toHaveCount(0);
+  expect((await prose.locator("p").allTextContents()).join("\n\n")).toBe(body);
+  await panel.getByRole("button", { name: "显示标注" }).click();
+  await expect(prose.locator("mark")).toHaveCount(8);
+});
+}
+
+for (const repairSource of ["confirmed", "candidate"] as const) {
+test(`review repair creates a precise candidate from ${repairSource} and keeps the original`, async ({ page }) => {
+  const fixture = await routeCurrentFileProject(page, `review-repair-${repairSource}`);
+  const chapterNumber = repairSource === "candidate" ? 2 : 1;
+  const original = fixture.story.history[0].body;
+  Object.assign(fixture.story.history[0], { quality_report: {
+    ok: false, issues: ["writing_review"], simplified_review: {
+      status: "blocked", pass: false, total_issues: 1, summary: "比喻过密",
+      issues: [{ message: "正文使用了18处显式比喻", suggestion: "改成直接叙述", category: "prose" }],
+      categories: { hard: { label: "硬伤", count: 0 }, dialogue: { label: "对话", count: 0 }, prose: { label: "正文", count: 1 }, ai_flavor: { label: "AI味", count: 0 } },
+    },
+  } });
+  const state: CandidateRouteState = { current: null };
+  if (repairSource === "candidate") {
+    state.current = pendingCandidate(fixture.projectId, chapterNumber, original);
+    state.current.quality_report = fixture.story.history[0].quality_report;
+  }
+  await routeCandidateLifecycle(page, fixture.encodedId, state);
+  let payload: Record<string, unknown> | null = null;
+  await page.route(`**/file-projects/${fixture.encodedId}/generation-jobs`, async route => {
+    payload = route.request().postDataJSON();
+    state.current = pendingCandidate(fixture.projectId, chapterNumber, "精修后的候选稿。");
+    state.current.quality_report = { ok: true, review_repair: { edits: [{ before: "他仿佛石像。", after: "他站着没动。", reason: "删去比喻" }] } };
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ job_id: "repair-job", status: "completed", chapter_number: chapterNumber, steps: [] }) });
+  });
+  await page.goto(`/projects/${fixture.encodedId}/write?chapter=${chapterNumber}`);
+  if (repairSource === "candidate") await expect(page.getByRole("region", { name: "候选稿", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "按审查精修", exact: true }).click();
+  const panel = page.getByRole("region", { name: "审查精修" });
+  await expect(panel).toContainText("正文使用了18处显式比喻");
+  await panel.getByRole("button", { name: "生成精修候选稿" }).click();
+  await expect(page.getByRole("region", { name: "候选稿", exact: true })).toContainText("精修后的候选稿。");
+  expect(payload).toEqual({ chapter_number: chapterNumber, operation: "review_repair", ...(repairSource === "candidate" ? { source_candidate_id: "candidate-2" } : {}) });
+  await page.getByText("查看逐处修改（1处）", { exact: true }).click();
+  await expect(page.getByRole("region", { name: "候选稿", exact: true })).toContainText("他站着没动。");
+  if (repairSource === "confirmed") {
+    await page.getByText("查看当前已提交版本", { exact: true }).click();
+    await expect(page.getByRole("region", { name: "候选稿", exact: true })).toContainText(original);
+  } else {
+    await expect(page.getByText("查看当前已提交版本", { exact: true })).toHaveCount(0);
+  }
+  expect(fixture.story.history[0].body).toBe(original);
+});
 }
 
 test("write page can regenerate the current file-project chapter", async ({ page }) => {
@@ -3865,13 +3978,18 @@ test("write page can regenerate the current file-project chapter", async ({ page
 
   await page.goto(`/projects/${fixture.encodedId}/write?chapter=1`, { waitUntil: "domcontentloaded" });
   await expect(page.locator(".ws-reader__body")).toContainText("商会印记的旧铜牌");
+  await page.getByText("下一章与创作工具", { exact: true }).click();
+  await page.getByRole("textbox", { name: "本次重写要求" }).fill("保留剧情结果，修正随身物品和封记衔接。");
   await page.getByRole("button", { name: "重新生成本章" }).click();
 
-  await expect.poll(() => regenerationPayload).toMatchObject({ chapter_number: 1 });
-  await expect(page.locator("div.ws-reader__body")).toContainText("商会印记的旧铜牌");
+  await expect.poll(() => regenerationPayload).toMatchObject({ chapter_number: 1, guidance: "保留剧情结果，修正随身物品和封记衔接。" });
+  await page.getByText("查看当前已提交版本", { exact: true }).click();
+  await expect(page.locator(".ws-previous-version .ws-reader__body")).toContainText("商会印记的旧铜牌");
   await expect(page.getByLabel("候选稿")).toContainText("REGENERATED_CHAPTER");
   await page.getByRole("button", { name: "确认提交" }).click();
   await expect(page.locator("div.ws-reader__body")).toContainText("REGENERATED_CHAPTER");
+  await page.getByText("下一章与创作工具", { exact: true }).click();
+  await expect(page.getByRole("textbox", { name: "本次重写要求" })).toHaveValue("");
   expect(calls.filter((path) => path.endsWith("/overview"))).toHaveLength(2);
   expect(calls.some((path) => /^\/file-stories\/[^/]+$/.test(path))).toBe(false);
   expect(calls.filter((path) => path.endsWith("/chapters/1"))).toHaveLength(2);
@@ -4073,7 +4191,7 @@ test("write page accepts three-stage runtime state", async ({ page }) => {
 
   await page.goto("/projects/p-test/write", { waitUntil: "domcontentloaded" });
 
-  await expect(page.getByRole("heading", { name: "章节：第 1 章" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "第 1 章", exact: true })).toBeVisible();
   await expect(page.locator(".ws-reader")).toContainText("ORIGINAL_BY_AGENT");
 });
 
@@ -4208,7 +4326,7 @@ test("非法状态 JSON 页面内报错且不发请求，非网游隐藏游戏�
   await expect(page.getByRole("heading", { name: "当前状态", exact: true })).toBeVisible();
   await expect(page.getByText("修为境界", { exact: true })).toBeVisible();
   await expect(page.getByText("筑基初期", { exact: true })).toBeVisible();
-  await expect(page.getByText("守祠人之子", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("稳定档案").getByText("守祠人之子", { exact: true })).toBeVisible();
   await expect(page.locator("body")).not.toContainText("##");
   await expect(page.locator("body")).not.toContainText("aliases");
   await expect(page.getByText("状态补充", { exact: true })).toHaveCount(0);
