@@ -4,7 +4,7 @@ from copy import deepcopy
 import re
 from typing import Any
 
-from packages.story_core.chapter_history import replace_chapter_record
+from packages.story_core.chapter_history import replace_chapter_record, uses_modular_memory
 from packages.story_core.chapter_state_helpers import (
     GAME_STATE_FIELDS,
     sync_game_panel_from_state,
@@ -691,6 +691,10 @@ class ChapterStateSyncMixin:
                         _sync_game_panel_from_state(character)
 
     def _sync_ledger_from_chapter_body(self, state: dict[str, Any], chapter: dict[str, Any]) -> dict[str, Any]:
+        # Modular chapters already carry reviewed changes. Parsing a character's
+        # dialogue as a second game ledger would promote guesses to formal facts.
+        if uses_modular_memory(chapter):
+            return state
         body = str(chapter.get("body") or "")
         protagonist_body = _without_monster_stat_surfaces(body)
         is_game_story = self._is_game_story_payload(self.project(), state)

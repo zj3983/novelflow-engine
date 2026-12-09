@@ -70,6 +70,8 @@ from packages.story_core.quality import validate_bundle
 from packages.story_core.runtime_config import get_runtime_strategy_settings
 
 from packages.story_core.skill_packs import (
+    ProjectSkill,
+    new_book_skill_selection,
     skill_pack_prompt_context,
     writer_skill_pack_prompt_context,
 )
@@ -415,6 +417,7 @@ class CreateProjectRequest(BaseModel):
 
     enabled_skill_ids: list[str] = Field(default_factory=list)
     enabled_skill_module_ids: list[str] = Field(default_factory=list)
+    project_skills: list[ProjectSkill] = Field(default_factory=list)
 
     pipeline_stage: str = "imported"
 
@@ -454,6 +457,7 @@ class UpdateProjectRequest(BaseModel):
 
     enabled_skill_ids: list[str] | None = None
     enabled_skill_module_ids: list[str] | None = None
+    project_skills: list[ProjectSkill] | None = None
 
     status: str | None = None
 
@@ -573,6 +577,7 @@ class ProjectResponse(BaseModel):
 
     enabled_skill_ids: list[str] = Field(default_factory=list)
     enabled_skill_module_ids: list[str] = Field(default_factory=list)
+    project_skills: list[ProjectSkill] = Field(default_factory=list)
     skill_module_selection_mode: Literal["legacy_all", "explicit"] = "explicit"
 
     status: str = "draft"
@@ -1789,6 +1794,7 @@ def _serialize_project(project: NovelProject) -> ProjectResponse:
         relationship_graph=project.relationship_graph,
 
         enabled_skill_ids=project.enabled_skill_ids,
+        project_skills=project.project_skills,
         enabled_skill_module_ids=(
             list(project.enabled_skill_module_ids)
             if project.enabled_skill_module_ids is not None
@@ -2439,6 +2445,10 @@ def _revise_latest_chapter(project: NovelProject, record, bundle, payload: Agent
 
 def create_project(payload: CreateProjectRequest) -> ProjectResponse:
 
+    selection = (payload.enabled_skill_ids, payload.enabled_skill_module_ids)
+    if not {"enabled_skill_ids", "enabled_skill_module_ids"}.intersection(payload.model_fields_set):
+        selection = new_book_skill_selection()
+
     project = NovelProject(
 
         project_id=payload.project_id,
@@ -2461,8 +2471,9 @@ def create_project(payload: CreateProjectRequest) -> ProjectResponse:
 
         relationship_graph=payload.relationship_graph,
 
-        enabled_skill_ids=payload.enabled_skill_ids,
-        enabled_skill_module_ids=payload.enabled_skill_module_ids,
+        enabled_skill_ids=selection[0],
+        enabled_skill_module_ids=selection[1],
+        project_skills=payload.project_skills,
 
         status="simulating" if payload.active_story_id else "draft",
 
@@ -2758,6 +2769,7 @@ def get_project_writing_packet(project_id: str, chapter_number: int | None = Non
     genre_id = resolve_novel_type_id(raw_genre_id) or raw_genre_id
     writer_skill_context = writer_skill_pack_prompt_context(
         project.enabled_skill_ids,
+        project_skills=project.project_skills,
         enabled_module_ids=project.enabled_skill_module_ids,
         genre_id=genre_id,
         max_chars_per_pack=2600,
@@ -3406,6 +3418,9 @@ def update_project(project_id: str, payload: UpdateProjectRequest) -> ProjectRes
 
         project.enabled_skill_module_ids = payload.enabled_skill_module_ids
 
+    if payload.project_skills is not None:
+        project.project_skills = payload.project_skills
+
     if payload.status is not None:
 
         project.status = payload.status
@@ -3554,9 +3569,12 @@ def create_story(payload: CreateStoryRequest) -> StoryResponse:
 
         agent_settings = get_runtime_strategy_settings()
 
+    skill_ids, module_ids = new_book_skill_selection()
     story = StoryState(
 
         story_id=payload.story_id,
+        enabled_skill_ids=skill_ids,
+        enabled_skill_module_ids=module_ids,
 
         outline=payload.outline,
 

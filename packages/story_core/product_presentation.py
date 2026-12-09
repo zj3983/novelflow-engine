@@ -10,6 +10,7 @@ STATES = {
     "ready": ("可以继续", "neutral", "所需内容已准备好，可以继续创作。"),
     "running": ("正在创作", "neutral", "正在处理，请等待完成。"),
     "completed": ("已完成", "success", "这一部分已完成，可以查看或继续。"),
+    "waiting": ("等待前置任务", "neutral", "相关内容完成后，这一部分会继续。"),
     "stale": ("需要更新", "warning", "上游设定已修改，需要重新生成这一部分。"),
     "blocked": ("需要先处理", "danger", "请先完成或修改前面的相关内容。"),
     "validation_failed": ("设定还不完整", "danger", "这一部分需要补充，才能继续创作。"),
@@ -43,7 +44,7 @@ def problem(value):
         (("stages.missing_change", "missing_change"), "修炼阶段缺少升级条件。", "补充各阶段的升级条件，或让 AI 修复。"),
         (("stages.missing_name",), "修炼阶段缺少名称。", "为各个阶段补充名称。"),
         (("canon.hard_blocker", "hard_block", "quality_failed", "review_result_blocked"), "正文与已确认的故事事实存在冲突。", "请先修改或重新生成候选，再进行确认。"),
-        (("model_preflight", "model_request", "unsupported", "capability", "context_window", "budget"), "当前模型暂时不能完成这项创作。", "请到模型设置中重新测试或更换模型。"),
+        (("model.preflight", "model_preflight", "model_request", "unsupported", "capability", "context_window", "budget"), "当前模型暂时不能完成这项创作。", "请到模型设置中检查该模型的限额。"),
         (("revision", "source_conflict", "source_changed", "project_world_changed", "state_mismatch"), "相关内容已经修改，请重新查看后再操作。", "刷新页面，确认最新内容后再继续。"),
         (("foreshadowing_version_conflict", "relationship_graph_conflict"), "相关故事设定已被修改。", "刷新页面后确认最新关系或伏笔，再重新保存。"),
         (("character_profile_revision_conflict",), "人物设定已被修改。", "刷新人物卡片后确认最新设定，再重新保存。"),
@@ -87,6 +88,49 @@ def issues(records):
     return result
 
 
+def build_issues(records):
+    result = []
+    for record in records or ():
+        code = str(record.get("code") or "")
+        if code.startswith("model.preflight_"):
+            report = (record.get("details") or {}).get("preflight") or {}
+            estimates = report.get("estimates") or {}
+            guards = report.get("effective_preflight_guards") or {}
+            reason = report.get("reason")
+            required = estimates.get("required_input_tokens") or 0
+            margin = estimates.get("safety_margin_tokens") or 0
+            reserved = estimates.get("reserved_output_tokens") or 0
+            if reason == "required_input_over_limit":
+                limit = guards.get("input_token_limit") or guards.get("input_guard")
+                item = {"message": f"必要输入加安全余量约 {required + margin:,} token，当前输入上限为 {limit:,}。"} if limit else {"message": "必要输入超过当前模型的输入上限。"}
+            elif reason == "required_context_over_limit":
+                limit = guards.get("context_window") or guards.get("context_guard")
+                item = {"message": f"输入、输出预留和安全余量合计约 {required + margin + reserved:,} token，当前窗口为 {limit:,}。"} if limit else {"message": "请求超过当前模型的上下文窗口。"}
+            else:
+                item = problem(code)
+            item.update(tone="danger", suggestion="检查模型配置中的输入和上下文限额，然后重试当前部分。")
+        elif code in {
+            "opening.seed_goals", "opening.seed_relationship", "opening.character_card", "opening.book_extent",
+            "opening.volume_count", "opening.volume_antagonist", "opening.volume_content", "opening.chapter_cast",
+        }:
+            item = {"message": record["message"], "suggestion": "按提示修改已有内容，或从这个节点重试。", "tone": "danger"}
+        elif (code.startswith("world.") and code.endswith(".missing")) or code == "opening.invalid":
+            field = str(record.get("path") or "").rsplit(".", 1)[-1]
+            label = LABELS.get(field)
+            item = {
+                "message": f"请检查「{label}」是否填写了具体内容。" if label else "这部分有必填内容缺失或格式不符。",
+                "suggestion": "补齐已有内容，或按校验提示重试这个节点。",
+                "tone": "danger",
+            }
+        else:
+            item = problem(code)
+        if record.get("severity") == "warning":
+            item = {**item, "tone": "warning"}
+        if item not in result:
+            result.append(item)
+    return result
+
+
 LABELS = {
     "story_core": "故事核心", "world_model": "世界设定", "world_rules": "世界规则",
     "power_system": "成长体系", "power_system_spec": "成长体系", "stages": "修炼阶段",
@@ -100,9 +144,12 @@ LABELS = {
     "chapter": "章节", "chapters": "章节", "chapter_number": "章节序号", "beats": "情节节点",
     "must_not_write": "禁止内容", "must_include": "必须包含的内容", "author_constraints": "创作要求",
     "world_economy": "经济与生活", "world_society": "社会关系", "world_history": "历史背景",
+    "economy_rules": "经济与资源规则", "factions": "势力", "locations": "地点", "world_systems": "社会制度",
     "world_geography": "地理环境", "opening_input": "创作想法", "outline_execution_contract": "章节安排",
     "overall": "全书规划", "arcs": "分卷规划", "story": "故事", "start_chapter": "起始章节",
     "end_chapter": "结束章节", "planned_hook": "本章悬念", "next_focus": "后续方向",
+    "core_ending_chapter": "核心完结章", "extension_ceiling_chapter": "扩展上限", "planned_length": "预计章数",
+    "planned_arc_count": "预计分卷数", "stage_antagonist": "阶段反派", "cast": "出场人物", "relationship_notes": "人物关系",
     "consequences": "后果", "cause": "原因", "effect": "结果", "abilities": "能力",
     "logline": "故事主线", "protagonist_summary": "主角简介", "inciting_incident": "故事起因",
     "long_term_goal": "长远目标", "stakes": "面临的风险", "growth_arc": "成长方向",

@@ -201,10 +201,13 @@ def _has_verified_canon_evidence(
     canon_snapshot: dict[str, Any] | None,
 ) -> bool:
     sources, evidence = _snapshot_evidence(canon_snapshot)
-    if not sources and not evidence:
-        return False
     source_token = _evidence_token(source)
     evidence_token = _evidence_token(canon_evidence)
+    reading = (canon_snapshot or {}).get("reading") or {}
+    passages = [reading.get("tail"), *(item["text"] for item in reading.get("related", [])
+                                      if item["source"] == "chapter_body")]
+    if len(evidence_token) >= 4 and any(evidence_token in _evidence_token(p) for p in passages if p):
+        return True
     # An explicit quotation must itself be supported. A real source ID cannot
     # launder a fabricated quote into a blocking factual finding.
     if evidence_token:
@@ -389,6 +392,7 @@ def build_consistency_prompt(
         f"## 收尾状态\n{director_artifact.ending_state}\n\n"
         f"## 完整章节安排\n{_json_inline(director_artifact.outline_contract.model_dump(mode='json') if director_artifact.outline_contract else {})}\n\n"
         f"## 既定事实\n{facts or ('见下方Canon审稿快照，保留完整来源。' if canon_snapshot else '（无）')}\n\n"
+        + ((canon_snapshot or {}).get("chapter_brief") or "") + "\n\n"
         + (f"{character_state_section}\n\n" if character_state_section else "")
         + (f"{canon_snapshot_section}\n\n" if canon_snapshot_section else "")
         + f"## 正文\n{body}\n\n"
@@ -510,6 +514,7 @@ class FocusedConsistencyAgent:
                     (canon_snapshot or {}).get("schema_version") or ""
                 ),
                 "canon_as_of_chapter": (canon_snapshot or {}).get("as_of_chapter"),
+                "chapter_brief_id": (canon_snapshot or {}).get("chapter_brief_id"),
             },
         )
         # Runtime/model availability is not a fact about the manuscript. Surface
@@ -600,6 +605,12 @@ class FocusedConsistencyAgent:
             if not quote or len(quote) > 500 or quote not in body:
                 quote = ""
             evidence_chapter = None
+            reading = (canon_snapshot or {}).get("reading") or {}
+            if canon_evidence:
+                passages = [(reading.get("previous_chapter"), reading.get("tail") or "")]
+                passages.extend((item["chapter_number"], item["text"]) for item in reading.get("related", [])
+                                if item["source"] == "chapter_body")
+                evidence_chapter = next((n for n, prose in passages if canon_evidence in prose), None)
             for fact in (canon_snapshot or {}).get("facts") or []:
                 if not isinstance(fact, dict):
                     continue

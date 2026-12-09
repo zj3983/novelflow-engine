@@ -591,7 +591,13 @@ def test_title_strategy_keyword_projection_has_stable_prompt_budget(monkeypatch)
     assert len(guidance) <= len(baseline) + 160 + 12
 
 
-def test_generator_uses_planner_gateway_model_request():
+@pytest.mark.parametrize(("platform_id", "focus"), [
+    ("fanqie", "打算先试哪一步"),
+    ("qidian", "在什么条件下管用、在哪里会受限"),
+    ("jjwxc", "开篇里的一次选择、隐瞒或让步"),
+    ("qimao", "第一次争取的结果会落到谁身上"),
+])
+def test_generator_uses_planner_gateway_model_request(platform_id, focus):
     calls = []
 
     class Gateway:
@@ -603,7 +609,7 @@ def test_generator_uses_planner_gateway_model_request():
             )
 
     result = LLMOpeningDirectionGenerator(model_gateway=Gateway()).generate(
-        OpeningBrief(novel_type_id="urban", idea="An idea")
+        OpeningBrief(novel_type_id="urban", idea="An idea", publication_platform_id=platform_id, reader_channel_id="female")
     )
 
     assert len(result.directions) == 3
@@ -614,7 +620,14 @@ def test_generator_uses_planner_gateway_model_request():
     assert calls[0][1].max_tokens == 8192
     schema = json.loads(calls[0][1].system_prompt.split("输出 JSON Schema：", 1)[1])
     assert schema["$defs"]["GeneratedOpeningDirection"]["properties"]["protagonist_profile"]["type"] == "string"
-    assert "An idea" in calls[0][1].prompt
+    prompt = json.loads(calls[0][1].prompt)
+    assert prompt["idea"] == "An idea"
+    assert prompt["genre_label"] == runtime_novel_type("urban").name
+    assert prompt["publication_platform"]["id"] == platform_id
+    assert prompt["publication_platform"]["reader_channel"] == "女频"
+    assert prompt["publication_platform"]["reader_focus"]
+    assert "example" not in prompt["publication_platform"]
+    assert focus in prompt["publication_platform"]["guidance"]
 
 
 def test_generator_normalizes_arrow_separated_mystery_reveal_path():

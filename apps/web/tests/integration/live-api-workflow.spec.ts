@@ -112,9 +112,7 @@ test("live API: create, plan, preserve blocked candidate, confirm once, refresh,
   await page.getByRole("button", { name: "生成故事方向" }).click();
   await page.getByRole("radio", { name: /雨夜遗嘱/ }).check();
   await page.getByRole("button", { name: "采用这个方向" }).click();
-  await expect(page).toHaveURL(new RegExp(`${encodeURIComponent(projectId)}/outline$`));
-
-  await page.goto(`/projects/${encodeURIComponent(projectId)}/build`);
+  await expect(page).toHaveURL(new RegExp(`${encodeURIComponent(projectId)}/build$`));
   await expect(page.getByRole("heading", { name: "准备故事", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "开始准备故事" }).click();
   await expect(page.getByRole("button", { name: "生成规划", exact: true })).toBeVisible();
@@ -201,8 +199,31 @@ test("live API: create, plan, preserve blocked candidate, confirm once, refresh,
   await test.info().attach("synthetic-injection-audit.jsonl", { path: syntheticAuditLog, contentType: "application/x-ndjson" });
 });
 
+test("live API: a new book can write chapter one with only its own chapter outline", async ({ page }) => {
+  const firstEvent = readJsonLines(syntheticAuditLog).length;
+  const project = await page.request.post(`${apiBaseURL}/file-projects`, {
+    data: { mode: "blank", title: "首章即可开写", novel_type_id: "urban" },
+  });
+  expect(project.status()).toBe(201);
+  const encodedId = encodeURIComponent((await project.json()).project_id);
+  const prefix = `${apiBaseURL}/file-projects/${encodedId}`;
+  await page.goto(`/projects/${encodedId}/build`);
+  await page.getByRole("button", { name: "开始准备故事" }).click();
+  await page.getByRole("button", { name: "生成规划", exact: true }).click();
+  await waitForOrchestrationCompletion(page, prefix);
+  const graph = await browserGetJson(page, `${prefix}/build-graph`);
+  expect(graph.body.opening_chapter_count).toBe(1);
+  await page.getByRole("link", { name: "开始写作", exact: true }).click();
+  await page.getByRole("button", { name: "生成第一章" }).click();
+  await expect(await waitForCandidate(page, 1)).toContainText("律师核对第1章");
+  const plans = readJsonLines(syntheticAuditLog).slice(firstEvent)
+    .filter((item) => item.kind === "model" && item.task_id.startsWith("chapter_outline_"));
+  expect(plans.map((item) => item.task_id)).toEqual(["chapter_outline_1"]);
+});
+
 test("live API: cross-volume planning from a labeled synthetic confirmed-volume fixture", async ({ page }) => {
   test.setTimeout(360_000);
+  const firstEvent = readJsonLines(syntheticAuditLog).length;
   const seedOutput = execFileSync(
     "python",
     [path.join(__dirname, "seed_end_of_volume.py"), projectRoot],
@@ -222,9 +243,10 @@ test("live API: cross-volume planning from a labeled synthetic confirmed-volume 
   await expect(page.getByRole("button", { name: "规划下一卷" })).toBeVisible();
 
   await page.getByRole("button", { name: "规划下一卷" }).click();
-  await expect(page.getByText("正在准备后续章节。完成规划前，暂时不能生成新的正文。", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "生成规划" }).click();
   await waitForOrchestrationCompletion(page, `${apiBaseURL}/file-projects/${encodedId}`);
+  const nextWindow = await browserGetJson(page, `${apiBaseURL}/file-projects/${encodedId}/build-graph`);
+  expect(nextWindow.body.opening_chapter_count).toBe(53);
+  expect(nextWindow.body.tasks.some((task: { task_id: string }) => task.task_id === "chapter_outline_54")).toBe(false);
   await expect(page.getByRole("link", { name: "开始写作", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "开始写作" }).click();
   await expect(page.getByRole("button", { name: "生成下一章" })).toBeEnabled();
@@ -234,10 +256,13 @@ test("live API: cross-volume planning from a labeled synthetic confirmed-volume 
 
   await assertBrowserHitRealApi(settled, responses, "/product/actions", "POST", 200);
   await assertBrowserHitRealApi(settled, responses, "/product/build", "GET", 200);
-  await assertBrowserHitRealApi(settled, responses, "/product/write", "GET", 200);
+  await assertBrowserHitRealApi(settled, responses, "/outline/volume-workflow", "GET", 200);
+  await assertBrowserHitRealApi(settled, responses, "/generation-jobs", "POST", 200);
+  await assertBrowserHitRealApi(settled, responses, "/candidates", "GET", 200);
   await expect(page.locator("main")).not.toContainText(/artifact|revision|preflight|provenance|validation_failed/i);
-  const syntheticEvents = readJsonLines(syntheticAuditLog);
-  expect(syntheticEvents.some((item) => item.kind === "model" && item.task_id === "chapter_outline_51")).toBe(true);
+  const syntheticEvents = readJsonLines(syntheticAuditLog).slice(firstEvent);
+  expect(syntheticEvents.filter((item) => item.kind === "model" && item.task_id.startsWith("chapter_outline_")).map((item) => item.task_id))
+    .toEqual(["chapter_outline_51", "chapter_outline_52", "chapter_outline_53"]);
   expect(syntheticEvents.some((item) => item.kind === "candidate" && item.chapter_number === 51 && !item.hard_blocked)).toBe(true);
   await test.info().attach("real-api-requests.jsonl", { path: apiRequestsLog, contentType: "application/x-ndjson" });
   await test.info().attach("synthetic-injection-audit.jsonl", { path: syntheticAuditLog, contentType: "application/x-ndjson" });

@@ -8,8 +8,11 @@ import { ContinuationImportWizard } from "../../../components/ContinuationImport
 import {
   createFileProject,
   fetchNovelTypes as listNovelTypes,
+  fetchPublicationPlatforms,
   listSkillPacks,
   type NovelType,
+  type PublicationPlatform,
+  type ReaderChannelId,
 } from "../../../lib/api";
 import { DEFAULT_NOVEL_TYPE_ID } from "../../../lib/novelTypes";
 
@@ -39,6 +42,13 @@ export default function NewProjectPage() {
   const [typesLoading, setTypesLoading] = useState(true);
   const [typesError, setTypesError] = useState("");
   const [typesLoadVersion, setTypesLoadVersion] = useState(0);
+  const [platformId, setPlatformId] = useState("");
+  const [readerChannelId, setReaderChannelId] = useState<ReaderChannelId | "">("");
+  const [chapterWords, setChapterWords] = useState("");
+  const [platforms, setPlatforms] = useState<PublicationPlatform[]>([]);
+  const [platformsLoading, setPlatformsLoading] = useState(true);
+  const [platformsError, setPlatformsError] = useState(false);
+  const [platformsLoadVersion, setPlatformsLoadVersion] = useState(0);
   const [idea, setIdea] = useState("");
   const [commercialShuangwenEnabled, setCommercialShuangwenEnabled] = useState(false);
   const [commercialShuangwenAvailability, setCommercialShuangwenAvailability] =
@@ -83,6 +93,27 @@ export default function NewProjectPage() {
       cancelled = true;
     };
   }, [typesLoadVersion]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setPlatformsLoading(true);
+    setPlatformsError(false);
+
+    void fetchPublicationPlatforms()
+      .then((options) => {
+        if (!cancelled) setPlatforms(options);
+      })
+      .catch(() => {
+        if (!cancelled) setPlatformsError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setPlatformsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [platformsLoadVersion]);
 
   useEffect(() => {
     let cancelled = false;
@@ -183,6 +214,8 @@ export default function NewProjectPage() {
     [novelTypeId, novelTypes],
   );
 
+  const selectedPlatform = platforms.find((platform) => platform.id === platformId);
+  const readerFocus = readerChannelId && selectedPlatform?.reader_focus?.[readerChannelId];
   const canSubmit = useMemo(() => {
     if (typesLoading || typesError || !selectedNovelType) return false;
     if (mode === "continuation") return false;
@@ -224,6 +257,9 @@ export default function NewProjectPage() {
         mode,
         title: title.trim(),
         novel_type_id: novelTypeId,
+        ...(selectedPlatform ? { publication_platform_id: selectedPlatform.id } : {}),
+        ...(readerChannelId ? { reader_channel_id: readerChannelId } : {}),
+        ...(chapterWords ? { target_chapter_words: Number(chapterWords) } : {}),
         idea: mode === "inspiration" ? idea.trim() : "",
         ...(commercialShuangwenEnabled
           ? { narrative_enhancement_ids: ["commercial-shuangwen"] }
@@ -325,6 +361,77 @@ export default function NewProjectPage() {
               ))}
             </select>
             {selectedNovelType ? <small>{selectedNovelType.description}</small> : null}
+          </label>
+
+          <div className="ws-project-create__field">
+            <label htmlFor="publication-platform">目标发表平台</label>
+            <select
+              id="publication-platform"
+              value={platformId}
+              onChange={(event) => setPlatformId(event.target.value)}
+              aria-describedby="publication-platform-hint"
+              disabled={platformsLoading || platformsError}
+            >
+              <option value="">暂未确定</option>
+              {platforms.map((platform) => (
+                <option key={platform.id} value={platform.id}>{platform.name}</option>
+              ))}
+            </select>
+            <small id="publication-platform-hint" aria-live="polite">
+              {platformsLoading ? "正在加载平台…" : selectedPlatform?.description ?? "选个平台，看看同一段情节会怎么写。"}
+            </small>
+            {selectedPlatform?.example ? (
+              <figure className="ws-project-create__platform-example">
+                <figcaption>同一情节试写 · 末班车将停运</figcaption>
+                <blockquote>{selectedPlatform.example}</blockquote>
+              </figure>
+            ) : null}
+            {selectedPlatform?.opening_chapters?.length ? (
+              <details className="ws-project-create__platform-plan">
+                <summary>前三章写作任务</summary>
+                <ol>
+                  {selectedPlatform.opening_chapters.map((focus) => <li key={focus}>{focus}</li>)}
+                </ol>
+              </details>
+            ) : null}
+            {platformsError ? (
+              <div role="alert">
+                <small>平台列表加载失败。</small>{" "}
+                <button type="button" className="ws-btn" onClick={() => setPlatformsLoadVersion((value) => value + 1)}>
+                  重新加载平台
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="ws-project-create__field">
+            <label htmlFor="reader-channel">目标读者频道</label>
+            <select
+              id="reader-channel"
+              value={readerChannelId}
+              onChange={(event) => setReaderChannelId(event.target.value as ReaderChannelId | "")}
+              aria-describedby="reader-channel-hint"
+            >
+              <option value="">暂未确定</option>
+              <option value="male">男频</option>
+              <option value="female">女频</option>
+            </select>
+            <small id="reader-channel-hint" aria-live="polite">
+              {readerFocus || "选定频道后，开篇和写作会聚焦相应的读者期待。"}
+            </small>
+          </div>
+
+          <label className="ws-project-create__field">
+            <span>单章目标字数 <small>选填</small></span>
+            <input
+              type="number"
+              min={500}
+              max={20000}
+              step={1}
+              value={chapterWords}
+              onChange={(event) => setChapterWords(event.target.value)}
+              placeholder="使用默认篇幅"
+            />
           </label>
 
           <section className="ws-project-create__field--wide" aria-labelledby="narrative-enhancements-heading">

@@ -77,6 +77,68 @@ def _seed_project(export_root: Path, *, current_chapter: int = 50) -> str:
     return "file:p-volume-api"
 
 
+def test_chapter_window_fills_missing_plans_and_advances_after_confirmation(volume_api, monkeypatch):
+    from tests.story_core.test_volume_outline_acceptance import _ChapterEngine, _LifecycleGenerator, _make_project
+
+    client, export_root = volume_api
+    store = _make_project(export_root / "p-volume-lifecycle")
+    planner = _LifecycleGenerator()
+    monkeypatch.setattr(file_project_routes, "outline_planning_generator", planner)
+    root = "/file-projects/file:p-volume-lifecycle"
+    store.design_next_volume(planner)
+    outline = store.project_outline()
+    outline["chapters"] = [{"chapter_number": 51, "title": "私印", "action": "林修在账册背面找到一枚私印。"}]
+    store.update_project_outline(outline)
+
+    window = client.post(f"{root}/outline/chapter-window", json={"guidance": "保留私印这条线索"})
+    assert window.status_code == 200, window.text
+    assert window.json()["generated_chapter_numbers"] == [52, 53, 54]
+    assert client.post(f"{root}/outline/chapter-window").json()["generated_chapter_numbers"] == []
+    assert planner.detail_batches == [(52, 53, 54)]
+    assert client.get(f"{root}/outline").json()["chapters"][0]["title"] == "私印"
+
+    candidate = store.generate_next_chapter(engine=_ChapterEngine(), persist=False)["candidate"]
+    submitted = []
+    monkeypatch.setattr(file_project_routes._chapter_window_executor, "submit", lambda fn, *args: submitted.append((fn, args)))
+    confirmed = client.post(f"{root}/candidates/{candidate['candidate_id']}/confirm?force=true")
+    assert confirmed.status_code == 200, confirmed.text
+    assert store.persisted_state()["current_chapter"] == 51
+    assert len(submitted) == 1
+    fill_window, args = submitted[0]
+    fill_window(*args)
+    assert planner.detail_batches == [(52, 53, 54), (55,)]
+    assert store.require_volume_detail_for_prose(52)["window_missing_chapters"] == []
+
+
+def test_search_confirmed_prose_tracks_the_current_body(volume_api):
+    client, export_root = volume_api
+    project_id = _seed_project(export_root)
+    store = FileProjectStore(export_root / "p-volume-api")
+    paths = store.chapter_store.paths(13, "暂歇")
+    paths["markdown"].write_text("雕着灯纹的灯座朝南。", encoding="utf-8")
+    paths["json"].write_text(json.dumps({"chapter_title": "暂歇", "summary": "换班。",
+        "body_path": paths["markdown"].relative_to(store.root).as_posix()}), encoding="utf-8")
+    legacy = store.chapter_store.paths(2, "旧册")["json"]
+    legacy.write_text(json.dumps({"chapter_title": "旧册", "body": "扉页也有灯纹。"}), encoding="utf-8")
+    (store.chapters_dir / "0999-候选.md").write_text("候选里的灯纹。", encoding="utf-8")
+    url = f"/file-projects/{project_id}/prose-search"
+
+    def search(query):
+        response = client.get(url, params={"q": query})
+        assert response.status_code == 200, response.text
+        return [(row["chapter_number"], row["text"]) for row in response.json()["matches"]]
+
+    assert search("灯纹") == [(13, "雕着灯纹的灯座朝南。"), (2, "扉页也有灯纹。")]
+    paths["markdown"].write_text("雕着云纹的灯座朝西。", encoding="utf-8")
+    assert search("灯纹") == [(2, "扉页也有灯纹。")]
+    assert search("西") == [(13, "雕着云纹的灯座朝西。")]
+    assert search("换班") == []
+    store.continuity_store.mark_stale([2])
+    assert search("灯纹") == []
+    paths["json"].unlink()
+    assert search("云纹") == []
+
+
 def test_get_volume_workflow_returns_store_envelope(volume_api, monkeypatch) -> None:
     client, export_root = volume_api
     project_id = _seed_project(export_root)
@@ -246,8 +308,8 @@ def test_next_volume_endpoint_preserves_non_validation_model_failure(
     ("status", "expected_detail"),
     [
         ("volume_missing", "next_volume_required:51"),
-        ("volume_plan_ready", "volume_detail_required:volume-2"),
-        ("detail_partial", "volume_detail_incomplete:volume-2"),
+        ("volume_plan_ready", "chapter_outline_required:51"),
+        ("detail_partial", "chapter_outline_required:51"),
     ],
 )
 def test_body_generation_job_uses_precise_volume_gate_before_job_creation(
@@ -266,7 +328,7 @@ def test_body_generation_job_uses_precise_volume_gate_before_job_creation(
             "target_chapter": target_chapter,
             "status": status,
             "detail_status": "missing",
-            "next_action": "design_next_volume",
+            "next_action": "design_next_volume" if status == "volume_missing" else "generate_chapter_window",
             "volume_id": None if status == "volume_missing" else "volume-2",
             "volume_range": None if status == "volume_missing" else [51, 100],
         },
@@ -323,7 +385,7 @@ def test_legacy_generate_next_uses_same_precise_volume_gate(volume_api, monkeypa
             "target_chapter": target_chapter,
             "status": "volume_plan_ready",
             "detail_status": "missing",
-            "next_action": "generate_volume_detail",
+            "next_action": "generate_chapter_window",
             "volume_id": "volume-2",
             "volume_range": [51, 100],
         },
@@ -332,4 +394,4 @@ def test_legacy_generate_next_uses_same_precise_volume_gate(volume_api, monkeypa
     response = client.post(f"/file-projects/{project_id}/generate-next", json={})
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == "volume_detail_required:volume-2"
+    assert response.json()["detail"] == "chapter_outline_required:51"

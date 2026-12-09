@@ -26,12 +26,16 @@ from __future__ import annotations
 
 import re
 import hashlib
+import json
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
+from packages.story_core.canon.schemas import item_feature_names
+from packages.story_core.model_gateway.contracts import ModelRequest
 from packages.story_core.continuity.delta import (
     ContinuityDelta,
     EntityAddition,
+    EntityUpdate,
     ForeshadowingChange,
     InventoryChange,
     LocationMovement,
@@ -218,6 +222,7 @@ class FactExtractorContext:
     canon_view: dict[str, Any] = field(default_factory=dict)
     continuity_facts: list[dict[str, Any]] = field(default_factory=list)
     candidate_entities: list[dict[str, Any]] = field(default_factory=list)
+    chapter_brief_id: str = ""
 
 
 # --- Helpers -------------------------------------------------------------------
@@ -300,7 +305,7 @@ def _candidate_card(
 
 
 def _deterministic_entity_additions(
-    context: FactExtractorContext,
+    context: FactExtractorContext, feature_names: set[str],
 ) -> list[EntityAddition]:
     artifact = context.director_artifact
     requirements = getattr(artifact, "entity_requirements", None) or []
@@ -313,6 +318,8 @@ def _deterministic_entity_additions(
         name = str(getattr(requirement, "name", "") or "").strip()
         key = (kind, name)
         if not kind or not name or key in seen:
+            continue
+        if kind in ("item", "equipment") and name in feature_names:
             continue
         seen.add(key)
         if _resolve_entity_id(name, context.canon_view) is not None:
@@ -349,9 +356,8 @@ def _deterministic_entity_additions(
                 "lifecycle",
             }
         }
-        notes = str(getattr(requirement, "notes", "") or "").strip()
-        if notes:
-            attributes.setdefault("summary", notes)
+        if card.get("lifecycle") == "proposed":
+            attributes = {}
         additions.append(
             EntityAddition(
                 chapter_number=context.chapter_number,
@@ -365,6 +371,64 @@ def _deterministic_entity_additions(
             )
         )
     return additions
+
+
+def _item_feature_changes(context: FactExtractorContext, runtime: FactExtractorRuntime | None) -> tuple[set[str], list[EntityUpdate]]:
+    owners: dict[str, list[tuple[str, list[str]]]] = {}
+    for entity_id, card in context.canon_view.get("by_id", {}).items():
+        for name in item_feature_names(card.get("kind", ""), card.get("attributes") or {}):
+            owners.setdefault(name, []).append((entity_id, [card["canonical_name"], *card.get("aliases", [])]))
+    if not owners:
+        return set(), []
+    if runtime is not None:
+        items = [{"entity_id": entity_id, "owner": names[0], "aliases": names[1:], "feature": feature}
+                 for feature, cards in owners.items() for entity_id, names in cards
+                 if feature in context.body or any(n in context.body for n in names)]
+        return set(owners), _read_feature_observations(context, items, runtime) if items else []
+    changes = []
+    sentences = _split_sentences(context.body)
+    for name, candidates in owners.items():
+        for entity_id, aliases in candidates:
+            matches = [s for s in sentences if name in s and any(alias in s for alias in aliases)]
+            if len(matches) != 1:
+                continue
+            quote = matches[0]
+            if any(other != entity_id and any(alias in quote for alias in names) for other, names in candidates):
+                continue
+            changes.append(EntityUpdate(chapter_number=context.chapter_number, source_sentence=quote,
+                entity_id=entity_id, changes={"feature_observations": {name: quote}}))
+    return set(owners), changes
+
+
+def _read_feature_observations(context: FactExtractorContext, items: list[dict], runtime: FactExtractorRuntime) -> list[EntityUpdate]:
+    from packages.story_core.agents.consistency.agent import _extract_payload
+
+    prompt = "\n".join([
+        "从本章最终正文为列出的物件特征选择原文证据。通读到章末，辨认物件及后文的简称和指代。"
+        "有误认、复查或实测时选最终确认的方位、形状、结果等。每项取最短的、足以交代结果的一段连续正文，逐字照录。"
+        "只提名字、查验未果、猜测、回忆或计划均不算实际观察。正文没有证实该项时用空字符串。",
+        '只返回 JSON {"observations":[{"index":1,"quote":"正文连续原文或空字符串"}]}，每个序号恰好一次。',
+        json.dumps([{"index": i, **item} for i, item in enumerate(items, 1)], ensure_ascii=False),
+        "<body>", context.body, "</body>",
+    ])
+    response = runtime.complete(ModelRequest(prompt=prompt, provider="", model="", operation="item_feature_observations",
+        system_prompt="Extract evidence only from the supplied manuscript. Return JSON.", json_mode=True, temperature=0.1,
+        metadata={"chapter_number": context.chapter_number, "chapter_brief_id": context.chapter_brief_id}))
+    rows = _extract_payload(response).get("observations")
+    if not isinstance(rows, list) or len(rows) != len(items):
+        raise ValueError("item_feature_observations_unverified")
+    by_index = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("item_feature_observations_unverified")
+        index, quote = row.get("index"), row.get("quote")
+        if (type(index) is not int or not 1 <= index <= len(items) or index in by_index
+                or not isinstance(quote, str) or (quote and (not quote.strip() or quote not in context.body))):
+            raise ValueError("item_feature_observations_unverified")
+        by_index[index] = quote
+    return [EntityUpdate(chapter_number=context.chapter_number, source_sentence=by_index[i],
+                         entity_id=item["entity_id"], changes={"feature_observations": {item["feature"]: by_index[i]}})
+            for i, item in enumerate(items, 1) if by_index[i]]
 
 
 def _canon_view_with_additions(
@@ -778,13 +842,16 @@ def _safe_model_extract(
 class FactExtractor:
     """The single entry point for assembling a ``ContinuityDelta``."""
 
-    def __init__(self, *, runtime: FactExtractorRuntime | None = None) -> None:
+    def __init__(self, *, runtime: FactExtractorRuntime | None = None, feature_runtime: FactExtractorRuntime | None = None) -> None:
         self._runtime = runtime
+        self._feature_runtime = feature_runtime
 
     def extract(self, context: FactExtractorContext) -> ContinuityDelta:
         delta = ContinuityDelta(chapter_number=context.chapter_number)
-        additions = _deterministic_entity_additions(context)
+        feature_names, feature_changes = _item_feature_changes(context, self._feature_runtime)
+        additions = _deterministic_entity_additions(context, feature_names)
         delta.entity_additions.extend(additions)
+        delta.entity_updates.extend(feature_changes)
         effective_context = replace(
             context,
             canon_view=_canon_view_with_additions(context.canon_view, additions),

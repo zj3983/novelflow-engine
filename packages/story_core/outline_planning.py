@@ -478,6 +478,18 @@ def _require_text(value: str, error: str) -> None:
         raise ValueError(error)
 
 
+def required_planning_character_fields(card: PlanningCharacterCard) -> dict[str, str]:
+    fields = {"identity": card.identity_profile.current_identity}
+    if card.importance in {"core", "major"}:
+        fields.update(
+            origin=card.identity_profile.origin,
+            occupation=card.identity_profile.occupation,
+            goal=card.story_drive.immediate_goal,
+            stakes=card.story_drive.failure_stakes,
+        )
+    return fields
+
+
 def _chapter_contract_section(chapter: Any, section_name: str) -> Any:
     if isinstance(chapter, dict):
         return chapter.get(section_name)
@@ -903,12 +915,8 @@ def validate_generated_opening_plan(
     for card in plan.characters:
         if card.profile_status == "stub":
             continue
-        _require_text(card.identity_profile.current_identity, f"missing_character_identity:{card.name}")
-        if card.importance in {"core", "major"}:
-            _require_text(card.identity_profile.origin, f"missing_character_origin:{card.name}")
-            _require_text(card.identity_profile.occupation, f"missing_character_occupation:{card.name}")
-            _require_text(card.story_drive.immediate_goal, f"missing_character_goal:{card.name}")
-            _require_text(card.story_drive.failure_stakes, f"missing_character_stakes:{card.name}")
+        for field, value in required_planning_character_fields(card).items():
+            _require_text(value, f"missing_character_{field}:{card.name}")
     if trope_templates is not None:
         validate_generated_trope_selection(
             plan,

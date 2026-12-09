@@ -162,17 +162,20 @@ def assert_review_current(store, candidate: CandidateDraft, *, allow_historical_
 
 
 def recheck(store, candidate_id: str, *, expected: str,
-            consistency_runtime=None, fact_extractor=None) -> CandidateDraft:
+            consistency_runtime=None, fact_extractor=None, chapter_brief=None, context_review_gateway=None) -> CandidateDraft:
     """Recheck this exact body, using the existing Canon Review and extractor.
 
     The caller owns the existing generation-job lifecycle. Failed/incomplete
     reviews leave the edited candidate untouched and unconfirmable.
     """
     from packages.story_core.agents import pipeline
+    from packages.story_core.contextual_prose_review import (
+        apply_contextual_review, chapter_review_plan, project_review_skills, review_contextual_prose,
+    )
+    from packages.story_core.skill_packs import project_skills_of
     from packages.story_core.agents.contracts import DirectorArtifact
     from packages.story_core.candidate_semantics import review_candidate_semantics
     from packages.story_core.agents.fact_extractor import FactExtractor, FactExtractorContext
-    from packages.story_core.canon.review_snapshot import build_canon_review_snapshot
     from packages.story_core.models import StoryState
     from packages.story_core.modular_bundle_adapter import adapt_modular_bundle_to_legacy
     from packages.story_core.prompt_templates import prompt_template_scope
@@ -195,15 +198,18 @@ def recheck(store, candidate_id: str, *, expected: str,
         director = DirectorArtifact.model_validate(saved_director)
         from packages.story_core.opening_build.execution import verify_writer_planning
         verify_writer_planning(store.root, director)
-        context = pipeline._ensure_writer_context(project_root=store.root,
-            chapter_number=candidate.chapter_number, director_artifact=director)
-        canon = pipeline._ensure_canon_service(store._load_canon_registry(), store.root)
+        state = store._generation_state_for_target(dict(store.state()), candidate.chapter_number)
+        story = StoryState.model_validate(store._story_state_payload_for_direction(state, store.project(), candidate.chapter_number))
+        if opening.enabled(store):
+            story = execution.bind_story_planning(store, story)
+        registry = store._load_canon_registry()
+        snapshot = chapter_brief
+        if snapshot is None:
+            _, snapshot = pipeline.prepare_chapter_inputs(store.root, candidate.chapter_number, registry, story=story,
+                                                         reference_text=candidate.body + director.model_dump_json())
+        context = pipeline.writer_context_from_brief(store.root, director, snapshot)
+        canon = pipeline._ensure_canon_service(pipeline.chapter_registry(registry, snapshot), store.root)
         canon_view = pipeline._canon_view_for(canon)
-        snapshot = build_canon_review_snapshot(project_root=store.root,
-            chapter_number=candidate.chapter_number, registry=canon.registry,
-            continuity_facts=list(context.continuity_facts or []),
-            character_cards=list(context.character_cards or []),
-            entity_cards=list(context.entity_cards or []), world_rules=list(context.world_rules or []))
         historical = candidate.chapter_number <= int(store.persisted_state().get("current_chapter") or 0)
         if (candidate.operation == "regenerate" or historical) and (
             not snapshot.get("bounded_state_available") or snapshot.get("stale_base_state")
@@ -214,7 +220,6 @@ def recheck(store, candidate_id: str, *, expected: str,
             snapshot = with_previous_confirmed_prose(store, snapshot, candidate.chapter_number)
         preflight, prepared = pipeline._preflight_entities(canon, director)
         context = pipeline._add_prepared_entities_to_context(context, prepared)
-        state = store._generation_state_for_target(dict(store.state()), candidate.chapter_number)
         source_body = None
         repair_contract = None
         if candidate.review_binding.get("kind") == "legacy-review-repair/v1":
@@ -256,17 +261,30 @@ def recheck(store, candidate_id: str, *, expected: str,
                     if baseline_contract["review_findings"] and baseline_contract["plan_sources"]:
                         baseline_contract["mode"] = "review_correction"
                     repair_contract = baseline_contract
-        story = StoryState.model_validate(store._story_state_payload_for_direction(
-            state, store.project(), candidate.chapter_number))
-        if opening.enabled(store):
-            story = execution.bind_story_planning(store, story)
-        snapshot["author_requirements"] = list(story.author_constraints) + (
-            list(director.outline_contract.must_not_write) if director.outline_contract else [])
 
     # No project lock while the runtime is contacted. Unavailability is NOT pass.
     with prompt_template_scope(store.prompt_template_object, store.prompt_template_source), prompt_call_recording(store.prompt_call_log()):
-        delta = (fact_extractor or FactExtractor()).extract(FactExtractorContext(
+        plan = chapter_review_plan(store.root, candidate.chapter_number)
+        required = plan.get("must_include") or []
+        contextual = candidate.quality_report.get("contextual_prose_review") or {}
+        digest = hashlib.sha256(candidate.body.encode("utf-8")).hexdigest()
+        current_review = (contextual.get("status") == "completed" and contextual.get("body_sha256") == digest
+                          and [row["requirement"] for row in contextual.get("coverage", [])] == required)
+        if not current_review:
+            contextual = {}
+            if required:
+                contextual = review_contextual_prose(candidate.body, {
+                    "chapter_number": candidate.chapter_number, "chapter_brief": snapshot["chapter_brief"],
+                    "chapter_brief_id": snapshot["chapter_brief_id"], "upstream_chapter_plan": plan,
+                    "director_artifact": director.model_dump(mode="json"), "character_cards": context.character_cards,
+                    **project_review_skills(project_skills_of(store.project())),
+                }, model_gateway=context_review_gateway)
+                if contextual["status"] != "completed":
+                    raise ValueError("context_review_incomplete")
+        runtime = consistency_runtime or pipeline._default_consistency_runtime(store.root)
+        delta = (fact_extractor or FactExtractor(feature_runtime=runtime)).extract(FactExtractorContext(
             body=candidate.body, chapter_number=candidate.chapter_number,
+            chapter_brief_id=snapshot.get("chapter_brief_id", ""),
             director_artifact=director, canon_view=canon_view,
             continuity_facts=list(context.continuity_facts or []),
             candidate_entities=[{**dict(card), "kind": "character"}
@@ -274,7 +292,7 @@ def recheck(store, candidate_id: str, *, expected: str,
                 + [dict(card) for card in context.entity_cards if isinstance(card, dict)]))
         findings, semantic_review = review_candidate_semantics(body=candidate.body,
             chapter_number=candidate.chapter_number, director=director, snapshot=snapshot, delta=delta,
-            runtime=consistency_runtime or pipeline._default_consistency_runtime(store.root), source_body=source_body,
+            runtime=runtime, source_body=source_body,
             repair_contract=repair_contract)
     if any(f.code in {"consistency.unavailable", "consistency.invalid_response"} for f in findings):
         raise ValueError("candidate_review_unavailable")
@@ -296,28 +314,8 @@ def recheck(store, candidate_id: str, *, expected: str,
             consistency_findings=[asdict(f) for f in findings], continuity_delta=delta,
             writer_context=context, canon_preflight=preflight, canon_review_snapshot=snapshot))
     bundle.chapter_title = candidate.chapter_title
-    # A revised body may realise the same plan differently. The legacy adapter
-    # derives its chapter summary from planned scene results; those are not
-    # evidence that the revised prose still contains the old events. Rebuild
-    # body-derived history from this extraction, never from the saved draft or
-    # its director's intended results.
-    from packages.story_core.chapter_history import apply_chapter_history
-    extracted_sentences = []
-    for name in ("entity_additions", "entity_updates", "relationship_changes", "inventory_changes",
-                 "task_progressions", "location_movements", "timeline_advances", "foreshadowing_changes"):
-        for fact in getattr(delta, name, []):
-            sentence = fact.source_sentence.strip()
-            if sentence and sentence in candidate.body and sentence not in extracted_sentences:
-                extracted_sentences.append(sentence)
-    bundle.chapter_summary = {
-        **bundle.chapter_summary, "chapter_title": candidate.chapter_title,
-        "summary": "正文摘录：" + candidate.body.strip()[:400], "facts": extracted_sentences,
-        "unresolved_threads": [], "resolved_threads": [],
-        "primary_conflict": {}, "secondary_conflict": {}, "event_beat": {},
-    }
-    bundle.updated_story = StoryState.model_validate(apply_chapter_history(
-        story.model_dump(mode="json"), bundle.chapter_summary))
-    bundle.foreshadowing = list(bundle.updated_story.foreshadowing or [])
+    bundle.chapter_summary["chapter_title"] = candidate.chapter_title
+    bundle.updated_story.chapter_summaries[-1].chapter_title = candidate.chapter_title
     payload = store._bundle_to_dict(bundle)
     payload["director_artifact"] = director.model_dump(mode="json")
     if candidate.submission_payload.get("opening_authority"):
@@ -328,10 +326,7 @@ def recheck(store, candidate_id: str, *, expected: str,
     if candidate.review_binding.get("kind") == "legacy-review-repair/v1":
         quality["review_repair"] = {**deepcopy(candidate.quality_report.get("review_repair") or {}),
                                     "fact_review": "completed"}
-    contextual = candidate.quality_report.get("contextual_prose_review") or {}
-    if (contextual.get("status") == "completed" and
-            contextual.get("body_sha256") == hashlib.sha256(candidate.body.encode("utf-8")).hexdigest()):
-        from packages.story_core.contextual_prose_review import apply_contextual_review
+    if contextual:
         quality = apply_contextual_review(quality, contextual)
     payload["quality_report"] = deepcopy(quality)
     with project_update_lock(store.root):
@@ -341,6 +336,7 @@ def recheck(store, candidate_id: str, *, expected: str,
         current.quality_report = quality
         current.submission_payload = payload
         current.continuity_delta = delta
+        current.context_snapshot_id = bundle.context_snapshot_id
         current.review_binding = {**current.review_binding, "state": "checked", "source": source}
         current.review_binding["result"] = review_digest(current)
         store.candidate_store.save(current)
@@ -366,18 +362,21 @@ def revise_with_ai(store, candidate_id: str, *, expected: str, guidance: str,
             raise ValueError("candidate_review_planning_missing")
         director = DirectorArtifact.model_validate(saved_director)
         execution.verify_writer_planning(store.root, director)
-        context = pipeline._ensure_writer_context(project_root=store.root,
-            chapter_number=candidate.chapter_number, director_artifact=director)
-        canon = pipeline._ensure_canon_service(store._load_canon_registry(), store.root)
+        registry = store._load_canon_registry()
+        _, snapshot = pipeline.prepare_chapter_inputs(store.root, candidate.chapter_number, registry,
+                                                     rewrite_guidance=guidance, reference_text=candidate.body)
+        context = pipeline.writer_context_from_brief(store.root, director, snapshot)
+        canon = pipeline._ensure_canon_service(pipeline.chapter_registry(registry, snapshot), store.root)
         _, prepared = pipeline._preflight_entities(canon, director)
         context = pipeline._add_prepared_entities_to_context(context, prepared)
         # Keep every existing required context field and the full contract.
         context = context.model_copy(update={"rewrite_guidance": (
             context.rewrite_guidance + "\n请按作者要求修改下面的候选，返回完整正文。\n"
-            + guidance + "\n待修改的完整正文：\n" + candidate.body)})
+            + guidance)})
         request = pipeline._build_writer_request(context=context, director_artifact=director)
+        request = request.model_copy(update={"revision_source_body": candidate.body})
     with prompt_template_scope(store.prompt_template_object, store.prompt_template_source), prompt_call_recording(store.prompt_call_log()):
         result = WriterAgent(runtime=writer_runtime or pipeline._default_writer_runtime(store.root)).run(request)
     edited = save_edit(store, candidate_id, body=result.body, expected=expected, expected_source=source)
     return recheck(store, edited.candidate_id, expected=candidate_authority(edited),
-                   consistency_runtime=consistency_runtime)
+                   consistency_runtime=consistency_runtime, chapter_brief=snapshot)

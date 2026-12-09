@@ -33,6 +33,7 @@ data/continuation-imports/
 
 # Build artifacts
 apps/web/.next-dev/
+apps/web/.next-writing-style-check/
 apps/web/.next-longform/
 apps/web/.next-longform-acceptance/
 apps/web/.next-acceptance-build/

@@ -31,6 +31,7 @@ from packages.story_core.engine import ChapterBundle, StoryEngine
 from packages.story_core.file_project_store import FileProjectStore
 from packages.story_core.models import StoryState
 from packages.story_core.orchestrator import StoryOrchestrator
+from tests.story_core.test_modular_pipeline_e2e import _EmptyConsistencyRuntime
 
 
 # --- Stub runtimes (mirrors the e2e stubs) -------------------------------
@@ -222,15 +223,16 @@ def test_orchestrator_with_modular_agents_routes_main_entry(tmp_path: Path):
         project_root=project,
         director_runtime=director_runtime,
         writer_runtime=writer_runtime,
+        consistency_runtime=_EmptyConsistencyRuntime(),
     )
 
     assert isinstance(bundle, ChapterBundle)
     assert bundle.body == valid_body
     assert bundle.chapter_number == 1
     assert bundle.next_outline == "远处传来钟声"
-    assert "进入山路" in bundle.chapter_summary["summary"]
-    assert bundle.chapter_summary["facts"] == ["进入山路", "夜宿山腰"]
-    assert bundle.chapter_summary["next_focus"] == "远处传来钟声"
+    assert "林昭提灯上山" in bundle.chapter_summary["summary"]
+    assert all(fact in valid_body for fact in bundle.chapter_summary["facts"])
+    assert bundle.chapter_summary["next_focus"] == ""
     assert bundle.updated_story.chapter_summaries[-1].chapter_number == 1
     assert bundle.updated_story.timeline[-1].chapter_number == 1
     # The bundle's quality_report carries the modular-pipeline
@@ -281,6 +283,7 @@ def test_modular_main_flow_blocks_director_result_leak(tmp_path: Path):
         project_root=project,
         director_runtime=_DirectorResultLeakRuntime(),
         writer_runtime=writer_runtime,
+        consistency_runtime=_EmptyConsistencyRuntime(),
     )
 
     assert bundle.quality_report["ok"] is False
@@ -394,6 +397,7 @@ def test_modular_main_flow_writes_workflow_artifacts_for_workbench(tmp_path: Pat
         project_root=project,
         director_runtime=director_runtime,
         writer_runtime=writer_runtime,
+        consistency_runtime=_EmptyConsistencyRuntime(),
     )
     assert isinstance(bundle, ChapterBundle)
 

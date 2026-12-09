@@ -204,7 +204,10 @@ def _context_result(
         math.ceil((required + optional) * SAFETY_MARGIN_RATIO),
     )
 
-    effective_input_limit = input_limit or UNKNOWN_INPUT_GUARD_TOKENS
+    # Codex CLI exposes a single combined window. The context check below
+    # reserves output inside it even when there is no separate input limit.
+    input_guard = context_limit if profile.identity.protocol == "codex_cli" and context_limit else UNKNOWN_INPUT_GUARD_TOKENS
+    effective_input_limit = input_limit or input_guard
     effective_context_limit = context_limit or UNKNOWN_CONTEXT_GUARD_TOKENS
     effective_output_limit = output_limit or UNKNOWN_OUTPUT_GUARD_TOKENS
     result = preflight_context(
@@ -221,7 +224,7 @@ def _context_result(
         "input_token_limit": input_limit,
         "context_window": context_limit,
         "max_output_tokens": output_limit,
-        "input_guard": None if input_limit is not None else UNKNOWN_INPUT_GUARD_TOKENS,
+        "input_guard": None if input_limit is not None else input_guard,
         "context_guard": None if context_limit is not None else UNKNOWN_CONTEXT_GUARD_TOKENS,
         "output_guard": None if output_limit is not None else UNKNOWN_OUTPUT_GUARD_TOKENS,
     }
@@ -476,7 +479,7 @@ def preflight_request(
         "unknown_limit_policy": {
             "action": "bounded_legacy_compatibility_guard",
             "unknown_limits": unknown_limits,
-            "input_tokens": UNKNOWN_INPUT_GUARD_TOKENS,
+            "input_tokens": effective_limits["input_guard"],
             "context_tokens": UNKNOWN_CONTEXT_GUARD_TOKENS,
             "max_output_tokens": UNKNOWN_OUTPUT_GUARD_TOKENS,
         },

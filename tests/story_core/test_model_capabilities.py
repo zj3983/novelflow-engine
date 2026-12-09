@@ -1132,6 +1132,30 @@ def test_preflight_preview_is_local_and_does_not_call_provider(tmp_path):
     assert sent == []
 
 
+def test_codex_preflight_reads_exact_model_window_from_cli_catalog(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "models_cache.json").write_text(json.dumps({"models": [{
+        "slug": "gpt-6.1-fixture", "context_window": 500_000, "effective_context_window_percent": 95,
+    }]}), encoding="utf-8")
+    gateway = RuntimeModelGateway(capability_resolver=ModelCapabilityResolver(
+        store=ModelCapabilityStore(tmp_path / "capabilities.json")
+    ))
+    settings = _preflight_settings(model="gpt-6.1-fixture").model_copy(update={
+        "provider_id": "codexcli", "protocol": "codex_cli", "api_key": "", "base_url": "",
+    })
+    request = ModelRequest(prompt="港" * 36_000, provider="", model="", operation="outline", max_tokens=14_000)
+    plan = gateway.preflight_resolved(settings, request)
+    assert plan.ready
+    assert plan.report["limits"]["context_window"]["value"] == 475_000
+    assert plan.report["limits"]["context_window"]["source"] == "official_catalog"
+    assert plan.report["limits"]["input_token_limit"]["state"] == "unknown"
+    assert plan.report["effective_preflight_guards"]["input_guard"] == 475_000
+
+    unknown = gateway.preflight_resolved(settings.model_copy(update={"model": "gpt-6.1-fixture-unknown"}), request)
+    assert not unknown.ready
+    assert unknown.report["effective_preflight_guards"]["input_guard"] == 32_768
+
+
 def test_character_director_writer_and_canon_review_share_runtime_preflight(
     tmp_path, monkeypatch
 ):

@@ -28,7 +28,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from packages.story_core.book_style import book_writing_preferences
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 from packages.story_core.skill_packs import (
+    ProjectSkill,
     resolve_enabled_skill_ids,
     resolve_enabled_skill_module_ids,
 )
@@ -118,17 +120,22 @@ class WriterContext(BaseModel):
     # one).
     project_title: str = ""
     genre: str = ""
+    publication_platform_id: PublicationPlatformId | None = None
+    reader_channel_id: ReaderChannelId | None = None
     writing_style: str = ""
     writing_guidance: str = ""
     writing_reference: str = ""
     rewrite_guidance: str = ""
     target_chapter_words: int | None = None
     previous_tail: str = ""
+    chapter_brief: str = ""
+    chapter_brief_id: str = ""
     continuity_facts: list[dict[str, Any]] = Field(default_factory=list)
     character_cards: list[dict[str, Any]] = Field(default_factory=list)
     entity_cards: list[dict[str, Any]] = Field(default_factory=list)
     world_rules: list[str] = Field(default_factory=list)
     craft_modules: list[dict[str, Any]] = Field(default_factory=list)
+    project_skills: list[ProjectSkill] = Field(default_factory=list, exclude=True)
     enabled_skill_ids: list[str] = Field(default_factory=list)
     # Preserve legacy pack-level selection separately from explicit no-modules.
     enabled_skill_module_ids: list[str] | None = None
@@ -141,6 +148,7 @@ def build_writer_context(
     chapter_number: int,
     director_artifact: DirectorArtifact,
     reader: ProjectContextReader | None = None,
+    include_memory: bool = True,
 ) -> WriterContext:
     """Build the writer's operational view for ``chapter_number``.
 
@@ -177,8 +185,8 @@ def build_writer_context(
     referenced = _entity_referenced_names(director_artifact)
     scene_locations = {beat.location for beat in director_artifact.scene_beats}
 
-    previous_path = f"chapters/{max(chapter_number - 1, 1):04d}.json"
-    previous_chapter = reader.try_read_json(previous_path, kind="chapter") or {}
+    previous_chapter = (reader.try_read_json(f"chapters/{chapter_number - 1:04d}.json", kind="chapter")
+                        if include_memory and chapter_number > 1 else None)
     previous_tail = ""
     continuity_facts: list[dict[str, Any]] = []
     if isinstance(previous_chapter, dict):
@@ -188,7 +196,7 @@ def build_writer_context(
     # Full character cards for actors in scope.
     character_cards: list[dict[str, Any]] = []
     characters_dir = system_root / "characters"
-    if characters_dir.exists():
+    if include_memory and characters_dir.exists():
         for path in sorted(characters_dir.glob("*.json")):
             try:
                 card = json.loads(path.read_text(encoding="utf-8"))
@@ -210,7 +218,7 @@ def build_writer_context(
     # Active entity cards for locations in scope, never retired.
     entity_cards: list[dict[str, Any]] = []
     entities_dir = system_root / "entities"
-    if entities_dir.exists():
+    if include_memory and entities_dir.exists():
         for path in sorted(entities_dir.glob("*.json")):
             if not path.is_file():
                 continue
@@ -232,9 +240,7 @@ def build_writer_context(
                 entity_cards.append(card)
 
     # Scene-tagged world rules.
-    world_rules_payload = reader.try_read_json(
-        "world-rules.json", kind="world-rules"
-    )
+    world_rules_payload = reader.try_read_json("world-rules.json", kind="world-rules") if include_memory else None
     world_rules = _resolve_world_rules(world_rules_payload, scene_locations)
 
     # Only enabled craft modules.
@@ -259,6 +265,8 @@ def build_writer_context(
         director_artifact=director_artifact,
         project_title=project_title,
         genre=genre,
+        publication_platform_id=project_payload.get("publication_platform_id"),
+        reader_channel_id=project_payload.get("reader_channel_id"),
         **book_writing_preferences(project_payload, state_payload),
         previous_tail=previous_tail,
         continuity_facts=continuity_facts,
@@ -266,6 +274,7 @@ def build_writer_context(
         entity_cards=entity_cards,
         world_rules=world_rules,
         craft_modules=craft_modules,
+        project_skills=project_payload.get("project_skills", []),
         enabled_skill_ids=resolve_enabled_skill_ids(project_payload, state_payload),
         enabled_skill_module_ids=resolve_enabled_skill_module_ids(
             project_payload,

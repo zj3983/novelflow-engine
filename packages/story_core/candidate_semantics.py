@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 from packages.story_core.agents.consistency import ConsistencyFinding, build_consistency_prompt, focused_consistency_review
 from packages.story_core.agents.consistency.agent import _extract_payload
-from packages.story_core.continuity.delta import FactSource
 from packages.story_core.model_gateway.preflight import ModelPreflightBlockedError
 from packages.story_core.persistence.candidate_confirmation_store import _assert_candidate_delta_evidence
 
@@ -28,13 +27,42 @@ REASONS = {
 
 
 def proposals_for(delta):
-    proposals = []
-    for field in type(delta).model_fields:
-        changes = getattr(delta, field)
-        if isinstance(changes, list):
-            proposals.extend({"change_id": f"{field}:{i}", "change": item.model_dump(mode="json")}
-                             for i, item in enumerate(changes) if isinstance(item, FactSource))
-    return proposals
+    return [{"change_id": key, "change": item.model_dump(mode="json")} for key, item in delta.sourced_changes()]
+
+
+def prose_delta_digest(body, delta):
+    data = {"body": body, "delta": delta.model_dump(mode="json")}
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def verify_memory_before_commit(store, chapter):
+    """Bind all state changes to the exact final text, including older pending drafts."""
+    from packages.story_core.agents import pipeline
+    from packages.story_core.agents.contracts import DirectorArtifact
+    from packages.story_core.continuity.delta import ContinuityDelta
+
+    number, body = chapter["chapter_number"], chapter["body"]
+    delta = ContinuityDelta.model_validate(chapter.get("continuity_delta") or {"chapter_number": number})
+    proposals = proposals_for(delta)
+    if not proposals:
+        return
+    report = chapter["quality_report"]
+    previous = report.get("candidate_semantic_review") or {}
+    if previous.get("prose_delta_digest") == prose_delta_digest(body, delta):
+        if previous.get("status") == "completed" and all(d["verdict"] == "supported" for d in previous["decisions"]):
+            return
+    director = DirectorArtifact.model_validate(chapter["director_artifact"])
+    snapshot = chapter.get("chapter_brief_snapshot")
+    if not snapshot:
+        _, snapshot = pipeline.prepare_chapter_inputs(store.root, number, store._load_canon_registry())
+    from packages.story_core.prompt_call_log import prompt_call_recording
+    from packages.story_core.prompt_templates import prompt_template_scope
+    with prompt_template_scope(store.prompt_template_object, store.prompt_template_source), prompt_call_recording(store.prompt_call_log()):
+        findings, review = review_candidate_semantics(body=body, chapter_number=number, director=director,
+            snapshot=snapshot, delta=delta, runtime=pipeline._default_consistency_runtime(store.root))
+    if any(f.blocking or f.code in {"consistency.unavailable", "consistency.invalid_response"} for f in findings):
+        raise ValueError("candidate_memory_unverified:" + "；".join(f.message for f in findings))
+    report["candidate_semantic_review"] = review
 
 
 def review_candidate_semantics(*, body, chapter_number, director, snapshot, delta, runtime, source_body=None, repair_contract=None):
@@ -73,6 +101,8 @@ def review_candidate_semantics(*, body, chapter_number, director, snapshot, delt
         "\n\n同时核验以下拟提交的状态变更。引文存在不等于变更成立：按上下文核对主体、对象、数量、方向和实际结果。"
         "否定、打算、假设、梦境、回忆、他人声称或谎言不能当成本章已经实现的客观变化；"
         "移动已有物品不等于获得新物品，出发/看见目的地不等于到达。没有充分证据时使用 uncertain，不能补写事实。"
+        "feature_observations 是所指物件在本章的特征观察记录，按对应物件、特征和正文证据核验；"
+        "旧特征可在本章被实际复验，只有回忆、推测或计划不算复验。"
         "repair_equivalence项必须比较原文与精修正文的事实含义：表达不同但事实相同为supported，"
         "事件结果改变为unsupported/changed_outcome，无法确定为uncertain。原文只用于等价性比较，不是新正文的事实。"
         "repair_correction项逐处比较原文与新稿：仅表达变化用supported/expression_only；"
@@ -96,7 +126,8 @@ def review_candidate_semantics(*, body, chapter_number, director, snapshot, delt
         + json.dumps(proposals, ensure_ascii=False)
     )
     request = SimpleNamespace(prompt=prompt, stage="consistency", metadata={"agent": "consistency",
-        "chapter_number": chapter_number, "operation": "candidate_delta_semantics", "review_id": review_id}, json_mode=True)
+        "chapter_number": chapter_number, "operation": "candidate_delta_semantics", "review_id": review_id,
+        "chapter_brief_id": snapshot.get("chapter_brief_id")}, json_mode=True)
     try:
         response = runtime.complete(request)
     except ModelPreflightBlockedError:
@@ -175,5 +206,5 @@ def review_candidate_semantics(*, body, chapter_number, director, snapshot, delt
                 message=f"拟提交的状态变化需要复核：{reason}", source="delta_semantics", blocking=True,
                 quote=item.get("changed_quote") or by_id[item["change_id"]]["source_sentence"]))
     return findings, {"status": "completed", "review_id": review_id, "proposals": len(proposals),
-                      "decisions": normalized,
+                      "decisions": normalized, "prose_delta_digest": prose_delta_digest(body, delta),
                       **({"correction_contract": repair_contract, "canon_as_of_chapter": snapshot.get("as_of_chapter")} if correction else {})}

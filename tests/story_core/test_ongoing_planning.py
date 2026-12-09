@@ -13,7 +13,9 @@ from apps.api.main import app
 from apps.api.routes import file_projects
 from packages.story_core.models import NovelProject
 from packages.story_core.opening_build import runtime, execution
-from tests.story_core.test_opening_build import opening_store, opening_payloads
+from packages.story_core.opening_build.definition import opening_graph
+from tests.story_core.test_opening_build import opening_payloads
+from tests.story_core.test_world_build_graph import _store
 from tests.story_core.test_opening_prose import FakeEngine
 from tests.story_core.test_candidate_confirmation_transaction import _long_body
 
@@ -24,10 +26,20 @@ def _nodes(template, start, end):
 
 
 def two_volume_store(tmp_path):
-    store, graph, service = opening_store(tmp_path)
+    # Existing releases can have a full first volume under the original graph.
+    store = _store(tmp_path, plugin_id="generic_webnovel")
+    project = NovelProject.model_validate(store.project())
+    graph = opening_graph(project, chapter_count=50)
+    store.build_graph_store().initialize(graph.definition)
+    store.snapshot_store.replace_json_transaction({store.webnovel_dir / runtime.SETTINGS: {
+        "schema_version": "opening-build/v1", "chapter_count": 50,
+        "source_revision": runtime.source_revision(store), "author_input": runtime.author_input(store),
+        "topology": runtime.topology(graph),
+    }})
+    service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
     payloads = opening_payloads()
     payloads["book_outline"]["overall"].update(
-        core_ending_chapter=60, extension_ceiling_chapter=60, planned_length=60)
+        core_ending_chapter=60, extension_ceiling_chapter=60, planned_length=60, planned_arc_count=2)
     first = payloads["volume_plan"]["arcs"][0]
     first.update(end_chapter=50, is_final_arc=False)
     first["story_nodes"] = _nodes(first["story_nodes"][0], 1, 50)
@@ -39,27 +51,17 @@ def two_volume_store(tmp_path):
         {"arc_id": arc["id"], "nodes": deepcopy(arc["story_nodes"])}
         for arc in (first, second)
     ]
+    for number in range(4, 51):
+        candidate = deepcopy(payloads["chapter_outline_3"])
+        candidate["chapter"].update(chapter_number=number, title=f"首卷第{number}章")
+        payloads[f"chapter_outline_{number}"] = candidate
     for task_id in graph.definition.ordered_task_ids:
         spec = graph.spec(task_id)
         candidate = (runtime.settings(store)["author_input"] if task_id == "opening_input" else
-            runtime.deterministic_candidate(store, task_id, NovelProject.model_validate(store.project()), graph)
+            runtime.deterministic_candidate(store, task_id, project, graph)
             if spec.kind == "deterministic" else payloads[task_id])
-        result = service.commit_candidate(task_id, candidate, requested_writes=spec.task.owns)
-        assert result.artifact, (task_id, result.validation.to_dict())
-    runtime.publish(store, graph, service, runtime.source_revision(store))
-    runtime.extend_first_volume(store, service.inspect_graph().graph_revision)
-    project = NovelProject.model_validate(store.project())
-    graph = runtime.graph_for(store, project)
-    service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
-    for number in range(4, 51):
-        candidate = deepcopy(opening_payloads()["chapter_outline_3"])
-        candidate["chapter"].update(chapter_number=number, title=f"首卷第{number}章")
-        task_id = f"chapter_outline_{number}"
         result = service.commit_candidate(task_id, candidate, requested_writes=graph.spec(task_id).task.owns)
         assert result.artifact, (task_id, result.validation.to_dict())
-    final = runtime.deterministic_candidate(store, "outline_execution_contract", project, graph)
-    result = service.commit_candidate("outline_execution_contract", final, expected_revision=1, source="deterministic")
-    assert result.artifact, result.validation.to_dict()
     runtime.publish(store, graph, service, runtime.source_revision(store))
     state = store.state()
     for character in state["characters"]:
@@ -164,9 +166,9 @@ def test_next_volume_requires_confirmed_boundary_and_preserves_old_release(tmp_p
     store = two_volume_store(tmp_path)
     _confirm_through(store, 4)
     with pytest.raises(ValueError, match="build_graph_changed"):
-        runtime.extend_next_volume(store, store.build_graph_store().read_state().graph_revision - 1)
+        runtime.extend_chapter_window(store, store.build_graph_store().read_state().graph_revision - 1, next_volume_only=True)
     with pytest.raises(ValueError, match="opening_volume_boundary_required"):
-        runtime.extend_next_volume(store, store.build_graph_store().read_state().graph_revision)
+        runtime.extend_chapter_window(store, store.build_graph_store().read_state().graph_revision, next_volume_only=True)
     _confirm_through(store, 50)
     original_marker = (store.webnovel_dir / "build_graph_materialization.json").read_bytes()
     original_outline = (store.webnovel_dir / "outline.json").read_bytes()
@@ -193,6 +195,7 @@ def test_next_volume_requires_confirmed_boundary_and_preserves_old_release(tmp_p
     assert store.project()["pipeline_stage"] == "world_ready"
     state = store.build_graph_store().read_state()
     assert state.tasks["chapter_outline_51"].status == "ready"
+    assert "chapter_outline_54" not in state.tasks
     assert state.tasks["outline_execution_contract"].status == "stale"
     assert state.tasks["chapter_outline_50"] == old.tasks["chapter_outline_50"]
     assert (store.webnovel_dir / "build_graph_materialization.json").read_bytes() == original_marker
@@ -263,7 +266,7 @@ def test_next_volume_requires_confirmed_boundary_and_preserves_old_release(tmp_p
         store.webnovel_dir / "state.json": original_state,
     })
     runtime.assert_planning_sources_current(store)
-    original_publish = runtime.publish_next_volume
+    original_publish = runtime.publish_chapter_window
     publish_calls = 0
     def interrupted_publish(*args):
         nonlocal publish_calls
@@ -271,30 +274,31 @@ def test_next_volume_requires_confirmed_boundary_and_preserves_old_release(tmp_p
         if publish_calls == 1:
             raise RuntimeError("synthetic interruption before release transaction")
         return original_publish(*args)
-    monkeypatch.setattr(runtime, "publish_next_volume", interrupted_publish)
+    monkeypatch.setattr(runtime, "publish_chapter_window", interrupted_publish)
     interrupted = run("continue")
     assert interrupted["status"] == "failed"
     assert runtime.settings(store).get("pending_extension")
     assert (store.webnovel_dir / "build_graph_materialization.json").read_bytes() == original_marker
-    assert (store.webnovel_dir / "outline.json").read_bytes() == original_outline
+    assert store.project_outline()["chapters"][-1]["chapter_number"] == 51
+    assert execution.capture(store)["chapter_number"] == 51
     # A valid human edit to an accepted future task remains supported. It must
     # survive the same release retry, without regenerating completed model tasks.
-    future = store.build_graph_store().read_artifact("chapter_outline_60")
+    future = store.build_graph_store().read_artifact("chapter_outline_53")
     changed_future = deepcopy(future.payload)
-    changed_future["chapter"]["title"] = "人工修订的第二卷结尾"
-    edited = client.patch(base + "/tasks/chapter_outline_60/artifact", json={
+    changed_future["chapter"]["title"] = "人工修订的第二卷线索"
+    edited = client.patch(base + "/tasks/chapter_outline_53/artifact", json={
         "expected_revision": future.revision, "payload": changed_future,
     })
     assert edited.status_code == 200, edited.text
     assert edited.json()["artifact"]["revision"] == future.revision + 1
     assert edited.json()["artifact"]["source"] == "human"
-    assert store.build_graph_store().read_artifact("chapter_outline_60", future.revision) == future
+    assert store.build_graph_store().read_artifact("chapter_outline_53", future.revision) == future
     completed = run("continue")
     assert completed["status"] == "completed", completed
     assert completed["materialized"]
     assert publish_calls == 2
     assert client.get(base).json()["materialization_status"] == "in_use"
-    assert Counter(calls) == Counter({"chapter_outline_51": 3, **{f"chapter_outline_{n}": 1 for n in range(52, 61)}})
+    assert Counter(calls) == Counter({"chapter_outline_51": 3, "chapter_outline_52": 1, "chapter_outline_53": 1})
     first_future = store.build_graph_store().read_artifact("chapter_outline_51")
     assert first_future.revision == 1 and first_future.source == "llm"
     assert first_future.provider == "test" and first_future.prompt_call_id
@@ -305,10 +309,10 @@ def test_next_volume_requires_confirmed_boundary_and_preserves_old_release(tmp_p
     assert (store.webnovel_dir / "state.json").read_bytes() == original_state_bytes
     assert "pending_extension" not in runtime.settings(store)
     assert runtime.settings(store)["plan_versions"][-1]["start_chapter"] == 51
-    assert store.build_artifact("chapter_outline_60")["payload"] == changed_future
+    assert store.build_artifact("chapter_outline_53")["payload"] == changed_future
     released_outline = store.snapshot_store.read_json(store.webnovel_dir / "outline.json", {})
     assert next(chapter for chapter in released_outline["chapters"]
-                if chapter["chapter_number"] == 60)["title"] == changed_future["chapter"]["title"]
+                if chapter["chapter_number"] == 53)["title"] == changed_future["chapter"]["title"]
     assert (store.webnovel_dir / "opening_plan_versions" / "v1" / "build_graph_materialization.json").exists()
     assert (store.webnovel_dir / "opening_plan_versions" / "v1" / "build_graph_materialization.json").read_bytes() == original_marker
     assert (store.webnovel_dir / "opening_plan_versions" / "v2" / "build_graph_materialization.json").exists()
@@ -351,6 +355,7 @@ def test_next_volume_requires_confirmed_boundary_and_preserves_old_release(tmp_p
     store.discard_candidate(unconfirmed["candidate_id"])
     _confirm_second_volume_modular(store, monkeypatch)
     assert store.state()["current_chapter"] == 53
+    assert runtime.next_chapter_window(store) == {"start_chapter": 54, "end_chapter": 56, "next_volume": False}
     for number in (51, 52, 53):
         receipt = store.snapshot_store.read_json(store.webnovel_dir / "opening_execution_receipts" / f"{number}.json", {})
         assert receipt["plan_version"] == 2
@@ -362,5 +367,5 @@ def test_extension_rejects_source_drift_without_migration(tmp_path):
     before = store.build_graph_store().read_state()
     store.update_project({"seed_outline": "作者在卷末改动源输入"})
     with pytest.raises(ValueError, match="opening_planning_source_conflict"):
-        runtime.extend_next_volume(store, before.graph_revision)
+        runtime.extend_chapter_window(store, before.graph_revision, next_volume_only=True)
     assert store.build_graph_store().read_state() == before

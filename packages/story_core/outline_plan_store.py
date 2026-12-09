@@ -32,6 +32,7 @@ from packages.story_core.outline_planning import (
 from packages.story_core.outline_planning_generation import OutlinePlanningBrief
 from packages.story_core.persistence.project_locking import with_project_update_lock
 from packages.story_core.project_outline import (
+    ChapterPlan,
     normalize_outline_for_story_type,
     normalize_project_outline,
     outline_from_legacy_project,
@@ -48,11 +49,30 @@ from packages.story_core.story_core_card import (
     StoryCoreCard,
     merge_story_core_into_overall,
 )
-from packages.story_core.volume_outline import validate_volume_structure
+from packages.story_core.volume_outline import chapter_has_plot_detail, usable_chapter_outlines, validate_volume_structure
 
 
 class OutlinePlanStoreMixin:
     """Project outline persistence, planning context, and generated plan merging."""
+
+    def author_outline(self) -> dict[str, Any]:
+        """Include chapter plans kept only in an older project's canonical outline."""
+        outline = self.project_outline()
+        canonical = self._read_json(self.story_system_dir / "outline.json", {})
+        if not canonical:
+            return outline
+        chapters = {row["chapter_number"]: row for row in outline["chapters"]}
+        for number, row in usable_chapter_outlines(canonical).items():
+            if chapter_has_plot_detail(chapters.get(number, {})):
+                continue
+            fields = {key: row[key] for key in ChapterPlan.model_fields if key in row}
+            summary = row.get("summary") if row.get("summary") != row.get("title") else ""
+            fields["title"] = chapters.get(number, {}).get("title") or fields.get("title", "")
+            fields["goal"] = fields.get("goal") or summary or ""
+            fields["action"] = fields.get("action") or summary or ""
+            fields["ending_hook"] = fields.get("ending_hook") or row.get("planned_hook", "")
+            chapters[number] = ChapterPlan.model_validate(fields).model_dump()
+        return {**outline, "chapters": [chapters[number] for number in sorted(chapters)]}
 
     @with_project_update_lock
     def project_outline(self) -> dict[str, Any]:
@@ -374,6 +394,8 @@ class OutlinePlanStoreMixin:
                 )
         return OutlinePlanningBrief(
             novel_type_id=novel_type_id,
+            publication_platform_id=project.get("publication_platform_id"),
+            reader_channel_id=project.get("reader_channel_id"),
             title=str(project.get("title") or ""),
             overall_context=dict(outline.get("overall") or {}),
             opening_direction=self._planning_opening_direction(project, outline),
@@ -444,6 +466,7 @@ class OutlinePlanStoreMixin:
                 ]
             ),
             enabled_skill_ids=resolve_enabled_skill_ids(project, state),
+            project_skills=project.get("project_skills", []),
             enabled_skill_module_ids=resolve_enabled_skill_module_ids(project, state),
         )
 

@@ -98,62 +98,89 @@ class Screen:
         graph = self.call("get_file_project_build_graph")
         tasks = graph.get("tasks") or []
         job = self.build_job
+        opening = graph.get("opening_graph")
         running = job.get("status") in {"pending", "queued", "running"} or any(t["status"] == "running" for t in tasks)
+        failed = not running and job.get("status") in {"failed", "conflicted", "interrupted"}
+        failed_task = job.get("failure_task_id") if failed else None
+        failed_title = next((product.part_title(t["task_id"], t["title"]) for t in tasks if t["task_id"] == failed_task), None)
+        job_issues = product.build_issues(job.get("diagnostics")) if failed else []
         revision = graph.get("graph_revision")
         completed = sum(t["status"] == "completed" for t in tasks)
+        complete = bool(tasks) and completed == len(tasks)
         attention = next((t for t in tasks if t["status"] in {"failed", "validation_failed", "review_required", "stale"}), None)
-        state = "running" if running else attention["status"] if attention else "completed" if tasks and completed == len(tasks) else "pending"
+        state = "running" if running else attention["status"] if attention else "completed" if complete else "pending"
         result = {"title": "准备故事", "subtitle": "完善故事设定和章节规划，然后开始写作。",
                   "status": product.status(state), "progress": {"completed": completed, "total": len(tasks),
                   "label": f"已完成 {completed} / {len(tasks)} 部分"}, "parts": [], "actions": [], "notices": []}
         if running:
             result["refresh_after_ms"] = 1500
-        if job.get("status") in {"failed", "conflicted", "interrupted"} and not running:
-            issue = product.problem(job.get("error_code"))
-            result["status"] = product.status("failed", issue["message"])
+            current = next((t for t in tasks if t["task_id"] == job.get("current_task_id")), None)
+            if current:
+                title = product.part_title(current["task_id"], current["title"])
+                result["status"] = product.status("running", f"正在生成{title}。")
+        if failed:
+            issue = job_issues[0] if job_issues else product.problem(job.get("error_code"))
+            message = f"{failed_title}上次生成未完成。{issue['message']}" if failed_title else issue["message"]
+            result["status"] = product.status("failed", message)
             result["notices"].append(issue["suggestion"])
+            if any(str(item.get("code", "")).startswith("model.preflight_") for item in job.get("diagnostics") or ()):
+                result["actions"].append({"token": "", "label": "查看模型配置", "enabled": True, "href": "/config"})
 
         def opening_action(name, label, endpoint):
             return self.action(name, label, revision, lambda values: self.call(endpoint,
                 request=workbench.BuildWorkbenchOpeningRequest(expected_graph_revision=revision)), enabled=not running)
 
-        if not graph.get("opening_graph"):
+        if not opening:
             result["actions"].append(opening_action("activate", "开始准备故事", "activate_file_project_opening_graph"))
         else:
             config = runtime.settings(self.store)
             if config.get("sync_pending") or (not config.get("execution") and config.get("source_revision") != runtime.source_revision(self.store)):
                 result["actions"].append(opening_action("sync", "更新创作想法", "sync_file_project_opening_input"))
-            if graph.get("opening_next_volume_available"):
-                result["actions"].append(opening_action("next-volume", "规划下一卷", "extend_file_project_next_volume"))
-                result["status"] = product.status("ready", "这一卷已完成，可以规划下一卷。")
+            window = graph.get("opening_next_chapter_window")
+            if window:
+                start, end = window["start_chapter"], window["end_chapter"]
+                chapters = f"第 {start} 章" if start == end else f"第 {start} 至 {end} 章"
+                label = "规划下一卷" if window["next_volume"] else "补后续章纲"
+                result["actions"].append(opening_action("chapter-window", label, "prepare_file_project_opening_chapter_window"))
+                result["status"] = product.status("ready", f"可接着准备{chapters}的细纲。")
             elif graph.get("opening_planning_pending"):
-                result["notices"].append("正在准备后续章节。完成规划前，暂时不能生成新的正文。")
-            elif tasks and completed == len(tasks) and not config.get("execution"):
-                plan = runtime.canonical_plan(self.store).outline
-                first = next((arc for arc in plan.arcs if arc.start_chapter == 1), None)
-                if first and first.end_chapter > config.get("chapter_count", 3):
-                    result["actions"].append(opening_action("first-volume", "完善本卷规划", "extend_file_project_opening_volume"))
+                pending = config["pending_extension"]
+                start, end = pending["start_chapter"], pending["end_chapter"]
+                chapters = f"第 {start} 章" if start == end else f"第 {start} 至 {end} 章"
+                result["notices"].append(f"本次补{chapters}的细纲。待写章的细纲就绪后即可开始写作。")
 
         if graph.get("initialized") and not (graph.get("opening_execution_started") and not graph.get("opening_planning_pending")):
-            for mode, label in (("continue", "生成规划"), ("rebuild_stale", "更新受影响的内容"), ("next", "继续下一部分")):
+            for mode, label in (("continue", "重试规划" if failed else "生成规划"), ("rebuild_stale", "更新受影响的内容"), ("next", "继续下一部分")):
                 if mode == "rebuild_stale" and not any(t["status"] == "stale" for t in tasks):
                     continue
                 result["actions"].append(self.action("build-" + mode, label, revision,
                     lambda values, mode=mode: self.call("start_file_project_build_orchestration",
                         request=workbench.BuildWorkbenchOrchestrationRequest(mode=mode)), enabled=not running))
-        if tasks and completed == len(tasks) and not running:
-            result["actions"].append(self.link("开始写作", "/write"))
+        if (opening and graph.get("opening_planning_pending")) or (complete and not running):
+            try:
+                if opening:
+                    execution.capture(self.store)
+            except ValueError:
+                pass
+            else:
+                if opening and not failed and not config.get("execution"):
+                    result["status"] = product.status("ready", "首章细纲已就绪，可以写第一章。确认正文后会自动补后续章纲。")
+                result["actions"].append(self.link("开始写作", "/write"))
         if action_token in self.actions:
             return result
         selected_id = None
+        part_statuses = {}
         for task in tasks:
-            key = _key(self.project_id, "part", task["task_id"])
-            result["parts"].append({"selection": key, "title": product.part_title(task["task_id"], task["title"]),
-                                    "status": product.status(task["status"])})
+            task_id = task["task_id"]
+            key = _key(self.project_id, "part", task_id)
+            task_state = "failed" if task_id == failed_task else "waiting" if task["status"] == "blocked" else task["status"]
+            part_statuses[task_id] = product.status(task_state)
+            result["parts"].append({"selection": key, "title": product.part_title(task_id, task["title"]),
+                                    "status": part_statuses[task_id]})
             if key == selection:
-                selected_id = task["task_id"]
+                selected_id = task_id
         if selected_id is None and tasks:
-            selected_id = (attention or tasks[0])["task_id"]
+            selected_id = failed_task or job.get("current_task_id") or (attention or tasks[0])["task_id"]
         for task in tasks:
             if task["task_id"] != selected_id and not all_actions:
                 continue
@@ -167,11 +194,12 @@ class Screen:
             task_id = task["task_id"]
             editable_payload = product.editable_payload(artifact.get("payload") or {}, detail.get("diagnostics"))
             fields, paths = product.editable_fields(editable_payload, lambda path: _key(task_id, path))
+            task_issues = job_issues if task_id == failed_task and job_issues else product.build_issues(detail.get("diagnostics"))
             item = {"selection": _key(self.project_id, "part", task_id),
                     "title": product.part_title(task_id, task["title"]),
-                    "description": product.status(task["status"])["message"],
+                    "description": part_statuses[task_id]["message"],
                     "paragraphs": [f'{field["label"]}：{field["value"]}' for field in fields],
-                    "issues": product.issues(detail.get("diagnostics")), "actions": []}
+                    "issues": task_issues, "actions": []}
             editable = detail.get("editable") and task["status"] != "review_required"
             if editable:
                 authority = [revision, artifact.get("revision")]
@@ -247,8 +275,6 @@ class Screen:
                 execution.capture(store)
             else:
                 store.require_volume_detail_for_prose(confirmed + 1)
-                if store.rolling_fill_status(confirmed + 1).get("status") not in {"present", "legacy"}:
-                    raise ValueError("outline_required")
         except ValueError as exc:
             ready = False
             result["status"] = product.status("blocked", product.problem(exc)["message"])
@@ -370,7 +396,8 @@ def init_creation_product_routes():
             raise HTTPException(409, "revision_conflict")
         result = callback(body.values)
         # Never forward engineering handler responses to the browser.
-        response = {"message": "操作已完成，请查看最新内容。"}
+        queued = isinstance(result, dict) and result.get("status") in {"queued", "pending", "running"}
+        response = {"message": "任务已开始，可以查看当前进度。" if queued else "操作已完成，请查看最新内容。"}
         if isinstance(result, dict) and result.get("redirect"):
             response["redirect"] = result["redirect"]
         return response

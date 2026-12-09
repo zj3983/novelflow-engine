@@ -21,7 +21,8 @@ from packages.story_core.novel_type_catalog import (
     runtime_novel_type,
 )
 from packages.story_core.novel_type_ids import canonical_novel_type_id
-from packages.story_core.skill_packs import skill_pack_prompt_context
+from packages.story_core.skill_packs import PROJECT_SKILL_ID, ProjectSkill, skill_pack_prompt_context
+from packages.story_core.slang_research import SLANG_PACK
 from packages.story_core.writing_taskbook import ensure_writing_taskbook, writer_facing_text
 from packages.story_core.book_style import render_book_writing_preferences
 from packages.story_core.world_blueprint_context import flatten_selected_rules
@@ -189,6 +190,7 @@ def resolve_writer_skill_context(
     module_ids: list[str] | None,
     *,
     genre_id: str,
+    project_skills: list[ProjectSkill] | None = None,
 ) -> dict[str, Any]:
     enabled_skills = [str(item).strip() for item in skill_ids if str(item).strip()]
     enabled_modules = (
@@ -196,12 +198,13 @@ def resolve_writer_skill_context(
         if module_ids is not None
         else None
     )
-    if not enabled_skills or enabled_modules == []:
+    if not project_skills and (not enabled_skills or enabled_modules == []):
         return {}
 
     context = skill_pack_prompt_context(
         enabled_skills,
         enabled_module_ids=enabled_modules,
+        project_skills=project_skills or [],
         purpose="writer",
         include_examples=True,
         genre_id=canonical_novel_type_id(genre_id),
@@ -222,7 +225,11 @@ def resolve_writer_skill_context(
                 and str(module.get("module_id") or "").strip() == "root"
             ):
                 continue
-            instructions = _writer_safe_skill_instructions(module.get("instructions", "")).strip()
+            instructions = module.get("instructions", "").strip()
+            if pack.get("skill_id") != PROJECT_SKILL_ID:
+                instructions = _writer_safe_skill_instructions(instructions)
+            if pack.get("skill_id") == SLANG_PACK and module.get("module_id") == "slang":
+                instructions = "联网融梗资料是备选。只在人物此刻说得出口、接得住对话的场景使用，本章可以完全不用梗。"
             if instructions:
                 modules.append(
                     {
@@ -251,6 +258,7 @@ def _skill_context_for_prompt(
         list(getattr(story, "enabled_skill_ids", [])),
         getattr(story, "enabled_skill_module_ids", None),
         genre_id=_writer_genre_id(story),
+        project_skills=getattr(story, "project_skills", None),
     )
 
 

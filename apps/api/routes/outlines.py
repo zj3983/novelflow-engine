@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from apps.api.routes.stories import store
 from apps.api.routes.stories import engine
+from apps.api.storage import sync_project_skills
 from packages.story_core.models import NovelOutline, NovelStatus, WorldBible
 from packages.story_core.outline_agent import OutlineAgent
 
@@ -55,6 +56,9 @@ def generate_outline(story_id: str, payload: GenerateOutlineRequest = GenerateOu
     if record is None:
         raise HTTPException(status_code=404, detail="story_not_found")
 
+    project_id = store.find_project_id_by_story(story_id)
+    if project_id and (project := store.get_project(project_id)):
+        sync_project_skills(record.story, project)
     outline = outline_agent.generate(record.story, target_chapters=payload.target_chapters)
     outline.created_at = _now()
     outline.updated_at = _now()

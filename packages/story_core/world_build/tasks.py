@@ -11,7 +11,9 @@ from typing import Any
 from packages.story_core.agent_base import parse_json_message_content
 from packages.story_core.build_graph.contracts import BuildDiagnostic
 from packages.story_core.models import NovelProject
+from packages.story_core.skill_packs import skill_pack_prompt_context
 from packages.story_core.novel_type_catalog import normalize_novel_type_ids
+from packages.story_core.publication_platforms import publication_platform_context
 
 from .definition import WorldBuildGraph, WorldBuildTaskSpec
 from .power_contract import select_power_progression_mode
@@ -393,6 +395,25 @@ def build_input_contract(
     if str(spec.task.validator_id).startswith("opening."):
         contract["schema_version"] = "opening-build-input/v1"
         contract.pop("existing_candidate", None)
+        chapter_number = (
+            int(task_id.removeprefix("chapter_outline_")) if task_id.startswith("chapter_outline_") else None
+        )
+        if chapter_number is not None or task_id in {"book_outline", "volume_plan", "event_chains"}:
+            purpose = "chapter_plan" if chapter_number is not None else "outline"
+            selected = skill_pack_prompt_context(
+                project.enabled_skill_ids, enabled_module_ids=project.enabled_skill_module_ids,
+                project_skills=project.project_skills, purpose=purpose, genre_id=graph.plugin_id,
+                include_examples=True, compact=True, max_serialized_chars=2200,
+            )
+            if selected:
+                contract["skill_context"] = {purpose: selected}
+        if chapter_number is not None or task_id in {"story_core", "longform_story_engine", "book_outline", "volume_plan", "event_chains"}:
+            platform = publication_platform_context(
+                project.publication_platform_id, "planning",
+                reader_channel_id=project.reader_channel_id, chapter_number=chapter_number,
+            )
+            if platform:
+                contract["publication_platform"] = platform
         if len(json.dumps(contract, ensure_ascii=False)) > 160_000:
             raise ValueError("opening_input_budget_exceeded")
         return contract
@@ -564,7 +585,12 @@ def build_task_prompt(
         f"只允许写入：{', '.join(spec.task.owns)}",
         f"禁止写入：{', '.join(spec.task.forbidden_writes) or '无'}",
         f"输出契约：{render(output_schema)}",
-        "输入只来自下面列出的已提交依赖 artifact；不得臆造未提供的事实。",
+        (
+            "剧情以作者约束和已提交的依赖为准。按平台和频道安排叙事重点。"
+            "规划前三章时，让目标、主角行动、兑现与章末问题体现在现有大纲字段里。只填写本任务负责的部分。"
+            if "publication_platform" in contract
+            else "输入只来自下面列出的已提交依赖 artifact；不得臆造未提供的事实。"
+        ),
         f"bounded input contract: {render(contract)}",
     ]
     if task_id.startswith("power_system_"):

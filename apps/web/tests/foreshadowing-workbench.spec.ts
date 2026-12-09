@@ -119,7 +119,7 @@ async function mockWorkspace(page: Page, characters = [character]) {
   }));
 }
 
-test("伏笔 tab 独立加载、编辑并保存标准化返回", async ({ page }) => {
+test("旧伏笔链接打开总纲账本并保存标准化返回", async ({ page }) => {
   await mockWorkspace(page);
   let savedItems: Array<Record<string, unknown>> | null = null;
   const initialItems = [{
@@ -141,9 +141,9 @@ test("伏笔 tab 独立加载、编辑并保存标准化返回", async ({ page }
     return fulfill(route, { items: initialItems });
   });
 
-  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline`);
-  await page.getByRole("tab", { name: "伏笔", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "伏笔账本" })).toBeVisible();
+  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline?tab=foreshadowing`);
+  await expect(page.getByRole("tab", { name: "总纲", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("region", { name: "伏笔账本" })).toBeVisible();
   await expect(page.getByLabel("伏笔内容")).toHaveValue("断香炉中藏着内门令牌碎片");
   await page.getByLabel("回收计划").fill("  第十二章借令牌锁定赵衡  ");
   await page.getByLabel("状态").selectOption("resolved");
@@ -176,10 +176,9 @@ test("伏笔保存期间锁定所有编辑入口", async ({ page }) => {
     return fulfill(route, { items });
   });
 
-  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline`);
-  await page.getByRole("tab", { name: "伏笔", exact: true }).click();
+  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline?tab=foreshadowing`);
   await page.getByRole("button", { name: "保存伏笔" }).click();
-  const panel = page.getByRole("tabpanel", { name: "伏笔" });
+  const panel = page.getByRole("region", { name: "伏笔账本" });
   await expect(panel.getByLabel("伏笔内容")).toBeDisabled();
   await expect(panel.getByLabel("状态")).toBeDisabled();
   await expect(panel.getByLabel("首次章")).toBeDisabled();
@@ -202,8 +201,7 @@ test("伏笔保存前校验章节范围且非法数据不发 PUT", async ({ page
     return fulfill(route, { items: [] });
   });
 
-  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline`);
-  await page.getByRole("tab", { name: "伏笔", exact: true }).click();
+  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline?tab=foreshadowing`);
   await page.getByRole("button", { name: "新增伏笔" }).click();
   await page.getByRole("button", { name: "保存伏笔" }).click();
   await expect(page.getByText("第 1 条伏笔：伏笔内容不能为空。", { exact: true })).toBeVisible();
@@ -231,20 +229,21 @@ test("大纲 tabs 关联 panel 并支持键盘切换焦点", async ({ page }) =>
   await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline`);
 
   const overall = page.getByRole("tab", { name: "总纲", exact: true });
-  await expect(overall).toHaveAttribute("id", "outline-tab-overall");
-  await expect(overall).toHaveAttribute("aria-controls", "outline-panel-overall");
+  const arcs = page.getByRole("tab", { name: "卷纲", exact: true });
+  const chapters = page.getByRole("tab", { name: "章纲", exact: true });
   await expect(overall).toHaveAttribute("tabindex", "0");
   await expect(page.locator("#outline-panel-overall")).toHaveAttribute("aria-labelledby", "outline-tab-overall");
   await overall.focus();
+  await expect(overall).toBeFocused();
+  await expect(overall).toHaveAttribute("aria-controls", "outline-panel-overall");
   await overall.press("ArrowRight");
-  await expect(page.getByRole("tab", { name: "阶段大纲", exact: true })).toBeFocused();
-  await expect(page.getByRole("tab", { name: "阶段大纲", exact: true })).toHaveAttribute("aria-selected", "true");
-  await page.getByRole("tab", { name: "阶段大纲", exact: true }).press("End");
-  const foreshadowing = page.getByRole("tab", { name: "伏笔", exact: true });
-  await expect(foreshadowing).toBeFocused();
-  await expect(foreshadowing).toHaveAttribute("aria-controls", "outline-panel-foreshadowing");
-  await expect(page.locator("#outline-panel-foreshadowing")).toHaveAttribute("aria-labelledby", "outline-tab-foreshadowing");
-  await foreshadowing.press("Home");
+  await expect(arcs).toBeFocused();
+  await expect(arcs).toHaveAttribute("aria-selected", "true");
+  await arcs.press("End");
+  await expect(chapters).toBeFocused();
+  await expect(chapters).toHaveAttribute("aria-controls", "outline-panel-chapters");
+  await expect(page.locator("#outline-panel-chapters")).toHaveAttribute("aria-labelledby", "outline-tab-chapters");
+  await chapters.press("Home");
   await expect(overall).toBeFocused();
 });
 
@@ -252,8 +251,7 @@ test("伏笔账本支持新增、筛选和删除", async ({ page }) => {
   await mockWorkspace(page);
   await page.route(`**/file-projects/${ENCODED_PROJECT_ID}/foreshadowing`, (route) => fulfill(route, { items: [] }));
 
-  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline`);
-  await page.getByRole("tab", { name: "伏笔", exact: true }).click();
+  await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline?tab=foreshadowing`);
   await expect(page.getByText("暂无伏笔记录。", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "未回收", exact: true })).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "新增伏笔" }).click();
@@ -273,10 +271,11 @@ test("伏笔 GET 失败不阻止大纲显示和编辑", async ({ page }) => {
   await page.route(`**/file-projects/${ENCODED_PROJECT_ID}/foreshadowing`, (route) => fulfill(route, { detail: "ledger unavailable" }, 503));
 
   await page.goto(`/projects/${ENCODED_PROJECT_ID}/outline`);
-  await expect(page.getByRole("tab", { name: "总纲", exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "总纲", exact: true }).click();
+  await page.getByRole("button", { name: "编辑总纲" }).click();
   await expect(page.getByLabel("核心故事")).toHaveValue("林照追查祖祠旧案。");
   await page.getByLabel("核心故事").fill("林照继续追查祖祠旧案。");
-  await page.getByRole("tab", { name: "伏笔", exact: true }).click();
+  await page.getByText("伏笔账本", { exact: true }).click();
   await expect(page.getByText(/伏笔加载失败.*ledger unavailable/)).toBeVisible();
 });
 

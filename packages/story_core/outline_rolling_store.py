@@ -65,6 +65,7 @@ from .outline_rolling import (
     RollingValidationError,
     validate_rolling_batch,
 )
+from .volume_outline import has_outline_text, usable_chapter_outlines
 
 
 _GENERATION_DIR = Path(".story-system") / "outline-generation"
@@ -131,60 +132,18 @@ def _read_existing_rolling_outline(
     return payload
 
 
-def _read_legacy_outline_chapter_numbers(
-    project_root: Path,
-) -> set[int]:
-    """Return the set of chapter numbers already on disk
-    in the legacy ``.webnovel/outline.json``.
-
-    The rolling fill treats the legacy outline as
-    "filled" so a chapter that the initial planning
-    pass already produced is never overwritten by a
-    later rolling fill.
-    """
-    target = project_root / ".webnovel" / "outline.json"
+def _read_outline(target: Path, *, error: str) -> dict[str, Any]:
     try:
         if not target.is_file():
-            return set()
-        payload = json.loads(target.read_text(encoding="utf-8"))
+            return {}
+        payload = json.loads(target.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
-        return set()
+        return {}
     except OSError as exc:
         raise RollingOutlineStoreError(
-            f"legacy_outline_read_failed: {exc}"
+            f"{error}: {exc}"
         ) from exc
-    if not isinstance(payload, dict):
-        return set()
-    chapters = payload.get("chapters")
-    if not isinstance(chapters, list):
-        return set()
-    numbers: set[int] = set()
-    for chapter in chapters:
-        if not isinstance(chapter, dict):
-            continue
-        number = chapter.get("chapter_number")
-        if (
-            isinstance(number, int)
-            and not isinstance(number, bool)
-            and number > 0
-        ):
-            numbers.add(number)
-    return numbers
-
-
-def _existing_chapter_numbers(payload: dict[str, Any]) -> set[int]:
-    """Return the set of chapter numbers already in the
-    rolling-outline payload, regardless of ``source``
-    marker.
-    """
-    numbers: set[int] = set()
-    for chapter in payload.get("chapters") or []:
-        if not isinstance(chapter, dict):
-            continue
-        number = chapter.get("chapter_number")
-        if isinstance(number, int) and not isinstance(number, bool) and number > 0:
-            numbers.add(number)
-    return numbers
+    return payload if isinstance(payload, dict) else {}
 
 
 def _write_json_atomic(target: Path, payload: dict[str, Any]) -> None:
@@ -308,56 +267,24 @@ class RollingOutlineStore:
         existing: dict[str, Any],
         new_chapters: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Return a new rolling-outline payload with the
-        new chapters appended after the existing rows.
-
-        Existing rows are kept verbatim (including their
-        ``source`` marker) so the operator can audit the
-        generated / manual split. New rows are marked
-        ``source = "generated"`` so the rolling fill can
-        refresh them in a future pass.
-        """
-        merged_chapters: list[dict[str, Any]] = []
-        seen_numbers: set[int] = set()
-        for chapter in existing.get("chapters") or []:
-            if not isinstance(chapter, dict):
-                continue
-            number = chapter.get("chapter_number")
-            if (
-                isinstance(number, int)
-                and not isinstance(number, bool)
-                and number > 0
-            ):
-                seen_numbers.add(number)
-            merged_chapters.append(chapter)
+        """Publish new details alongside the untouched, already planned chapters."""
+        new_numbers = {chapter["chapter_number"] for chapter in new_chapters}
+        merged_chapters = [
+            chapter for chapter in existing.get("chapters") or []
+            if isinstance(chapter, dict) and chapter.get("chapter_number") not in new_numbers
+        ]
         for chapter in new_chapters:
-            if not isinstance(chapter, dict):
-                continue
-            number = chapter.get("chapter_number")
-            if (
-                isinstance(number, int)
-                and not isinstance(number, bool)
-                and number > 0
-                and number in seen_numbers
-            ):
-                continue
             stamped = dict(chapter)
             if not stamped.get("source"):
                 stamped["source"] = "generated"
             stamped.setdefault("generated_at", _utc_timestamp())
             merged_chapters.append(stamped)
-            if (
-                isinstance(number, int)
-                and not isinstance(number, bool)
-                and number > 0
-            ):
-                seen_numbers.add(number)
         payload = dict(existing)
         payload["chapters"] = merged_chapters
         payload["schema_version"] = _ROLLING_SCHEMA_VERSION
         return payload
 
-    def _append_fill_log(
+    def append_fill_log(
         self,
         *,
         chapter_numbers: list[int],
@@ -398,6 +325,7 @@ class RollingOutlineStore:
         existing["rows"] = rows
         existing["last_chapter_numbers"] = list(chapter_numbers)
         existing["last_status"] = status
+        existing["last_error"] = error
         try:
             _write_json_atomic(log_path, existing)
         except OSError as exc:
@@ -441,9 +369,20 @@ class RollingOutlineStore:
         # existing rows and the backup can capture the
         # pre-call state.
         existing_rolling = _read_existing_rolling_outline(self._root)
-        legacy_numbers = _read_legacy_outline_chapter_numbers(self._root)
-        rolling_numbers = _existing_chapter_numbers(existing_rolling)
-        already_filled = legacy_numbers | rolling_numbers
+        canonical = _read_outline(self._root / ".story-system" / "outline.json", error="outline_read_failed")
+        legacy = _read_outline(self._root / ".webnovel" / "outline.json", error="legacy_outline_read_failed")
+        already_filled = usable_chapter_outlines(canonical, legacy, existing_rolling)
+        titles = {
+            row.get("chapter_number", row.get("number")): row["title"]
+            for outline in (canonical, legacy, existing_rolling)
+            for row in outline.get("chapters") or []
+            if isinstance(row, dict) and has_outline_text(row.get("title"))
+        }
+        existing_rows = {
+            chapter["chapter_number"]: chapter
+            for chapter in existing_rolling.get("chapters") or []
+            if isinstance(chapter, dict) and type(chapter.get("chapter_number")) is int
+        }
 
         # Step 3: only the chapters that are NOT already
         # on disk are written. ``validate_rolling_batch``
@@ -454,9 +393,17 @@ class RollingOutlineStore:
         for chapter, number in zip(validated_chapters, expected_chapter_numbers):
             if number in already_filled:
                 continue
+            existing_row = existing_rows.get(number)
+            if existing_row:
+                chapter = {**existing_row, **chapter}
+                for field in ("cast", "foreshadowing"):
+                    if existing_row.get(field):
+                        chapter[field] = existing_row[field]
+            if number in titles:
+                chapter["title"] = titles[number]
             new_chapters.append(chapter)
         if not new_chapters:
-            self._append_fill_log(
+            self.append_fill_log(
                 chapter_numbers=[],
                 volume_range=volume_range,
                 status="no_op",
@@ -480,7 +427,7 @@ class RollingOutlineStore:
             ) from exc
 
         # Step 5: append the audit log row.
-        self._append_fill_log(
+        self.append_fill_log(
             chapter_numbers=sorted(int(c["chapter_number"]) for c in new_chapters),
             volume_range=volume_range,
             status="filled",

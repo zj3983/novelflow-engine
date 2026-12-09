@@ -112,7 +112,8 @@ def repair_chapter_review(store: Any, chapter_number: int, *, source_candidate_i
     from packages.story_core.agents.contracts import DirectorArtifact
     from packages.story_core.continuity.delta import ContinuityDelta
     from packages.story_core.review_correction import correction_contract, CORRECTION_RULE, with_previous_confirmed_prose
-    from packages.story_core.canon.review_snapshot import build_canon_review_snapshot, select_review_entities
+    from packages.story_core.canon.review_snapshot import select_review_entities
+    from packages.story_core.agents.pipeline import prepare_chapter_inputs
 
     with project_update_lock(store.root):
         project, state = deepcopy(store.project()), dict(store.state())
@@ -135,8 +136,8 @@ def repair_chapter_review(store: Any, chapter_number: int, *, source_candidate_i
         base_chapter = digest(store.chapter(chapter_number)) if operation == "regenerate" else None
         state = store._generation_state_for_target(state, chapter_number)
         contract = correction_contract(store.root, chapter_number, chapter.get("quality_report") or {}, str(chapter.get("body") or ""))
-        snapshot = build_canon_review_snapshot(project_root=store.root, chapter_number=chapter_number,
-                                               registry=store._load_canon_registry())
+        _, snapshot = prepare_chapter_inputs(store.root, chapter_number, store._load_canon_registry(),
+                                             reference_text=chapter.get("body") or "")
         snapshot = with_previous_confirmed_prose(store, snapshot, chapter_number)
     body = str(chapter.get("body") or "")
     if not body.strip():
@@ -231,9 +232,18 @@ def repair_chapter_review(store: Any, chapter_number: int, *, source_candidate_i
         payload["opening_authority"] = deepcopy(chapter["opening_authority"])
     review = review_repaired_body(revised, quality, list(chapter.get("character_cards") or []))
     if orchestrator is None:
-        from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_plan
+        from packages.story_core.contextual_prose_review import review_contextual_prose, apply_contextual_review, chapter_review_plan, project_review_skills
+        from packages.story_core.skill_packs import project_skills_of
+        from packages.story_core.publication_platforms import publication_platform_context
+
+        platform = publication_platform_context(
+            project.get("publication_platform_id"), "prose",
+            reader_channel_id=project.get("reader_channel_id"), chapter_number=chapter_number,
+        )
         review = apply_contextual_review(review, review_contextual_prose(revised, {
             "upstream_chapter_plan": chapter_review_plan(store.root, chapter_number),
+            **project_review_skills(project_skills_of(project)),
+            **({"publication_platform": platform} if platform else {}),
             "chapter_number": chapter_number, "title": project.get("title"),
             "genre_context": project.get("world_blueprint"), "character_cards": chapter.get("character_cards"),
             "chapter_intent": chapter.get("chapter_intent"),

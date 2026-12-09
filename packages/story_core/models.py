@@ -4,6 +4,7 @@ import os
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from packages.story_core.skill_packs import ProjectSkill
 
 from packages.story_core.character_profiles import (
     BackgroundProfile,
@@ -20,6 +21,7 @@ from packages.story_core.character_profiles import (
 )
 
 from packages.story_core.env import load_environment_files
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId
 
 
 load_environment_files()
@@ -679,6 +681,7 @@ class StoryState(BaseModel):
     chapter_summaries: list[ChapterSummary] = Field(default_factory=list)
     memory_index: list[MemoryIndexEntry] = Field(default_factory=list)
     arc_recaps: list[ArcRecap] = Field(default_factory=list)
+    project_skills: list[ProjectSkill] = Field(default_factory=list, exclude=True)
     enabled_skill_ids: list[str] = Field(default_factory=list)
     # None means a legacy pack-level selection; [] explicitly disables modules.
     enabled_skill_module_ids: list[str] | None = None
@@ -695,6 +698,8 @@ class NovelProject(BaseModel):
 
     project_id: str
     title: str
+    publication_platform_id: PublicationPlatformId | None = Field(default=None, exclude_if=lambda value: value is None)
+    reader_channel_id: ReaderChannelId | None = Field(default=None, exclude_if=lambda value: value is None)
     source_path: str = ""
     seed_outline: str = ""
     world_summary: str = ""
@@ -707,6 +712,7 @@ class NovelProject(BaseModel):
     character_profiles: list[dict] = Field(default_factory=list)
     relationship_graph: list[dict] = Field(default_factory=list)
     story_core_context: dict = Field(default_factory=dict, exclude=True)
+    project_skills: list[ProjectSkill] = Field(default_factory=list)
     enabled_skill_ids: list[str] = Field(default_factory=list)
     # None means a legacy pack-level selection; [] explicitly disables modules.
     enabled_skill_module_ids: list[str] | None = None

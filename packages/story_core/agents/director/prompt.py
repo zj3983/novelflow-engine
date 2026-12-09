@@ -124,6 +124,7 @@ def build_outline_execution_contract(
         mid_feedback=_outline_text(chapter_sop.get("mid_feedback")),
         planned_turn=_outline_text(chapter_sop.get("turn")),
         payoff_contract=_outline_text_map(selected.get("payoff_contract")),
+        must_include=_outline_text_list(selected.get("must_include")),
         must_not_write=_outline_text_list(selected.get("must_not_write")),
     )
 
@@ -180,6 +181,7 @@ def _render_nearby_outline(context: DirectorContext) -> str:
                         f"计划转折：{contract.planned_turn}",
                         f"计划章末钩子：{contract.planned_hook}",
                         f"收益合同：{contract.payoff_contract}",
+                        *(["本章必写，逐项落实到场景：" + "；".join(contract.must_include)] if contract.must_include else []),
                         f"禁止提前写：{'；'.join(contract.must_not_write)}",
                         "Director 只能把本合同展开为 2–5 个可执行 Scene Beats，不得重新决定剧情方向；"
                         "不得改变核心收益、代价、状态变化，也不得用无关钩子替换计划章末钩子。",
@@ -263,6 +265,8 @@ def _render_nearby_outline(context: DirectorContext) -> str:
 
 
 def _render_previous_handoff(context: DirectorContext) -> str:
+    if context.chapter_brief:
+        return context.chapter_brief
     if (
         not context.previous_chapter_summary
         and not context.previous_chapter_tail
@@ -415,6 +419,7 @@ def build_director_prompt(
             "列出本章新出现或需要卡片支持的角色/物品/装备/技能/地点/组织/任务/怪物，"
             "kind 仅限：character / item / equipment / technique / location / organization / quest / monster / rule。",
             "每项都要填写 notes，用一两句写清本章身份、用途、已知效果或场景作用；不要只给名称。",
+            "物件上的纹样、缺口、颜色等外观特征归入所属物件的 notes。仅在本书将其设定为可独立存在的实体时单列卡片。",
             "",
             title_instruction,
             output_instruction,

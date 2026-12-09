@@ -348,7 +348,7 @@ class OpenAICharacterProposalProvider(BaseOpenAIProvider):
             temperature=float(story.agent_settings.temperature),
             max_tokens=min(2200, 500 + 280 * len(active_characters)),
             json_mode=True,
-            metadata={"chapter_number": chapter_number},
+            metadata={"chapter_number": chapter_number, "chapter_brief_id": (story.outline_context or {}).get("chapter_brief_id", "")},
         )
         response = self.complete(request)
         preflight_report = getattr(response, "preflight_report", {})
@@ -404,7 +404,8 @@ class OpenAICharacterProposalProvider(BaseOpenAIProvider):
 
     def _build_prompt(self, story: StoryState, characters: list[CharacterState]) -> str:
         current_summary = compact_text(
-            story.chapter_summaries[-1].summary if story.chapter_summaries else "No prior chapter.",
+            (story.outline_context or {}).get("previous_chapter_summary",
+                story.chapter_summaries[-1].summary if story.chapter_summaries else "No prior chapter."),
             260,
         )
         chapter_context = {}

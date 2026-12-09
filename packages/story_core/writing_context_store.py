@@ -11,6 +11,8 @@ from packages.story_core.chapter_length_policy import (
     CHAPTER_HARD_MIN_CHARS,
     CHAPTER_TARGET_MAX_CHARS,
     CHAPTER_TARGET_MIN_CHARS,
+    acceptance_chars,
+    target_chars,
 )
 from packages.story_core.character_profiles import is_non_character_card, merge_character_profile
 from packages.story_core.equipment_cards import equipment_cards_for_context, merge_equipment_cards
@@ -19,8 +21,10 @@ from packages.story_core.novel_type_catalog import normalize_novel_type_ids
 from packages.story_core.outline_rolling import rolling_chapter_to_outline_entry
 from packages.story_core.outline_rolling_store import RollingOutlineStore
 from packages.story_core.project_outline import select_outline_context
+from packages.story_core.volume_outline import chapter_has_plot_detail
 from packages.story_core.relationship_graph import select_relationship_subgraph
 from packages.story_core.skill_packs import (
+    project_skills_of,
     resolve_enabled_skill_ids,
     resolve_enabled_skill_module_ids,
     writer_skill_pack_prompt_context,
@@ -232,7 +236,7 @@ class WritingContextStoreMixin:
         project: dict[str, Any],
         target_chapter: int,
     ) -> dict[str, Any]:
-        raw_project_outline = self.project_outline()
+        raw_project_outline = self.author_outline()
         outline_source = str(raw_project_outline.get("source") or "")
         project_outline = dict(raw_project_outline)
         project_outline.pop("source", None)
@@ -428,6 +432,7 @@ class WritingContextStoreMixin:
             "style": str(state.get("style") or project.get("style") or ""),
             "current_chapter": int(state.get("current_chapter") or 0),
             "enabled_skill_ids": resolve_enabled_skill_ids(project, state),
+            "project_skills": project.get("project_skills", []),
             "enabled_skill_module_ids": resolve_enabled_skill_module_ids(project, state),
             "author_constraints": self._global_author_constraints(
                 project.get("author_constraints") or state.get("author_constraints") or []
@@ -559,31 +564,21 @@ class WritingContextStoreMixin:
         filled_chapter_numbers: list[int] = []
         error_message: str = ""
         rolling_store = RollingOutlineStore(self.root)
-        if rolling_store.read_chapter(target):
+        if chapter_has_plot_detail(rolling_store.read_chapter(target) or {}):
             next_chapter_outline_source = "rolling"
             rolling_fill_status_name = "present"
         else:
-            outline = self.project_outline()
-            chapters = outline.get("chapters") if isinstance(outline, dict) else None
-            if isinstance(chapters, list):
-                for chapter in chapters:
-                    if (
-                        isinstance(chapter, dict)
-                        and chapter.get("chapter_number") == target
-                    ):
-                        next_chapter_outline_source = "legacy"
-                        rolling_fill_status_name = "legacy"
-                        break
+            chapters = self.author_outline()["chapters"]
+            if any(chapter["chapter_number"] == target and chapter_has_plot_detail(chapter) for chapter in chapters):
+                next_chapter_outline_source = "legacy"
+                rolling_fill_status_name = "legacy"
         fill_log = self._read_rolling_fill_log()
-        if isinstance(fill_log, dict) and fill_log.get("last_status") == "failed":
-            rolling_fill_status_name = "failed"
-            error_message = str(fill_log.get("last_error") or "")
-            last_numbers = fill_log.get("last_chapter_numbers")
-            if isinstance(last_numbers, list):
-                filled_chapter_numbers = [
-                    int(n) for n in last_numbers
-                    if isinstance(n, int) and not isinstance(n, bool)
-                ]
+        if next_chapter_outline_source is None and fill_log and fill_log.get("last_status") == "failed":
+            last_numbers = fill_log.get("last_chapter_numbers") or []
+            if target in last_numbers:
+                rolling_fill_status_name = "failed"
+                error_message = str(fill_log.get("last_error") or "")
+                filled_chapter_numbers = list(last_numbers)
         return {
             "status": rolling_fill_status_name,
             "chapter_number": target,
@@ -612,7 +607,7 @@ class WritingContextStoreMixin:
         prior_numbers = [number for number in numbers if number < int(target or 0)]
         latest_context_number = prior_numbers[-1] if prior_numbers else 0
         latest_chapter = self.chapter(latest_context_number) if latest_context_number else {}
-        project_outline = dict(self.project_outline())
+        project_outline = dict(self.author_outline())
         project_outline.pop("source", None)
         selected_outline = select_outline_context(project_outline, int(target or 0))
         outline_context = {
@@ -734,10 +729,12 @@ class WritingContextStoreMixin:
             relevance_text,
             max_profiles=6,
         )
-        target_min_chars = FILE_CHAPTER_TARGET_MIN_CHARS
-        target_max_chars = FILE_CHAPTER_MAX_CHARS
-        acceptance_min_chars = FILE_CHAPTER_MIN_CHARS
-        acceptance_max_chars = FILE_CHAPTER_HARD_MAX_CHARS
+        target_range = target_chars(project.get("target_chapter_words"))
+        acceptance_range = acceptance_chars(project.get("target_chapter_words"))
+        target_min_chars = target_range["min"]
+        target_max_chars = target_range["max"]
+        acceptance_min_chars = acceptance_range["min"]
+        acceptance_max_chars = acceptance_range["max"]
         hard_locks = [
             (
                 f"正文目标为{target_min_chars}至{target_max_chars}字；"
@@ -834,6 +831,7 @@ class WritingContextStoreMixin:
         )
         writer_skill_context = writer_skill_pack_prompt_context(
             enabled_skill_ids,
+            project_skills=project_skills_of(project),
             enabled_module_ids=enabled_skill_module_ids,
             genre_id=genre_id,
             max_chars_per_pack=2600,

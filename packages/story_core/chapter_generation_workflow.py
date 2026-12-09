@@ -109,9 +109,6 @@ class ChapterGenerationWorkflowMixin:
         project = self.project()
         target_chapter = int(state.get("current_chapter") or 0) + 1
         self.require_volume_detail_for_prose(target_chapter)
-        outline_status = self.rolling_fill_status(target_chapter)
-        if outline_status.get("status") not in {"present", "legacy"}:
-            raise ValueError(f"chapter_outline_required:{target_chapter}")
         chapter_direction = self._resolve_chapter_direction(state, project, target_chapter, chapter_direction_id)
         if chapter_direction:
             state = dict(state)

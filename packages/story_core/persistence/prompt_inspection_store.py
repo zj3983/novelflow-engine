@@ -255,6 +255,7 @@ class PromptInspectionStoreMixin:
         ):
             skill_context = skill_pack_prompt_context(
                 enabled_skill_ids,
+                project_skills=story.project_skills,
                 enabled_module_ids=enabled_skill_module_ids,
                 purpose=purpose,
                 max_chars_per_pack=2600,

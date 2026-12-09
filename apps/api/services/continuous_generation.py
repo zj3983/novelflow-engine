@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -166,6 +167,7 @@ class ContinuousGenerationRunner:
         *,
         project_store: Any,
         job_store: ContinuousGenerationJobStore,
+        after_confirmation: Callable[[Any], None] | None = None,
     ) -> dict[str, object]:
         job = job_store.load(job_id)
         if job is None:
@@ -228,66 +230,15 @@ class ContinuousGenerationRunner:
                     stop_reason="ending_chapter_reached",
                     progress="已到设定的完结章，请审阅或修订现有结尾",
                 )
-            # Pre-flight: the rolling outline is the cheapest gate and
-            # the most user-actionable.  Run it after the workflow read
-            # so a hard read failure still surfaces as ``failed`` rather
-            # than being mis-classified as a missing outline.  Skip the
-            # check entirely when the project doesn't expose a ``root``
-            # directory (test fakes, pre-rolling-outline projects) so
-            # the legacy volume gate stays the source of truth.
-            root = getattr(project_store, "root", None)
-            if root is not None:
-                try:
-                    from packages.story_core.outline_rolling_store import (
-                        RollingOutlineStore,
-                    )
-
-                    rolling_payload = (
-                        RollingOutlineStore(root).read_rolling_outline() or {}
-                    )
-                except Exception as exc:
-                    return job_store.update(
-                        job_id,
-                        status="failed",
-                        phase="checking_outline",
-                        current_chapter=next_chapter,
-                        error=f"outline_read_failed:{type(exc).__name__}:{exc}",
-                        progress=f"第 {next_chapter} 章细纲状态读取失败",
-                    )
-                rolling_chapter_numbers = {
-                    int(row["chapter_number"])
-                    for row in rolling_payload.get("chapters", [])
-                    if isinstance(row, dict)
-                    and isinstance(row.get("chapter_number"), int)
-                    and not isinstance(row.get("chapter_number"), bool)
-                }
-                if next_chapter not in rolling_chapter_numbers:
-                    return job_store.update(
-                        job_id,
-                        status="stopped",
-                        phase="checking_outline",
-                        current_chapter=next_chapter,
-                        stop_reason=f"chapter_outline_required:{next_chapter}",
-                        progress=f"请先生成第 {next_chapter} 章细纲",
-                    )
-
-            workflow_status = str(workflow.get("status") or "")
-            if workflow_status != "detail_complete":
+            if workflow["next_action"] != "generate_prose":
+                missing_volume = workflow["status"] == "volume_missing"
                 return job_store.update(
                     job_id,
                     status="stopped",
                     phase="checking_outline",
                     current_chapter=next_chapter,
-                    stop_reason=(
-                        "next_volume_required"
-                        if workflow_status == "volume_missing"
-                        else "volume_detail_required"
-                    ),
-                    progress=(
-                        "请先设计下一卷"
-                        if workflow_status == "volume_missing"
-                        else "请先补完整卷章节细纲"
-                    ),
+                    stop_reason="next_volume_required" if missing_volume else f"chapter_outline_required:{next_chapter}",
+                    progress="请先准备卷纲" if missing_volume else f"请先补第 {next_chapter} 章章纲",
                 )
 
             job = job_store.update(
@@ -398,3 +349,5 @@ class ContinuousGenerationRunner:
                 phase="between_chapters",
                 progress=f"第 {next_chapter} 章已确认",
             )
+            if after_confirmation is not None:
+                after_confirmation(project_store)

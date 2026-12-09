@@ -138,21 +138,12 @@ class ChapterStore:
 
     def _hydrate_body_from_markdown(self, chapter: dict[str, Any]) -> str | None:
         body_path_value = chapter.get("body_path")
-        expected_sha = chapter.get("body_sha256")
-        if not body_path_value or not expected_sha:
+        if not body_path_value:
             return None
         markdown_path = self.root / str(body_path_value)
         if not markdown_path.is_file():
             return None
-        text = markdown_path.read_text(encoding="utf-8")
-        actual_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        if actual_sha != expected_sha:
-            # Hash mismatch: prefer the on-disk content (it might
-            # have been intentionally edited) but signal the
-            # mismatch via ``detect_markdown_mismatch`` for callers
-            # that need to surface it.
-            return text
-        return text
+        return markdown_path.read_text(encoding="utf-8-sig")
 
     def read_review(self, chapter_number: int, default: Any = None) -> Any:
         path = self.reviews_directory / f"{chapter_number:04d}.json"

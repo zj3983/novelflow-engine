@@ -25,6 +25,8 @@ from packages.story_core.http_retry import post_json_with_retry
 from packages.story_core.model_gateway import ModelRequest, RuntimeModelGateway
 from packages.story_core.novel_type_catalog import novel_type_prompt_context, runtime_novel_type
 from packages.story_core.novel_type_ids import canonical_novel_type_id
+from packages.story_core.outline_templates import OUTLINE_EVENT_GUIDANCE
+from packages.story_core.publication_platforms import PublicationPlatformId, ReaderChannelId, publication_platform_context
 from packages.story_core.outline_planning import (
     CHAPTER_SOP_MODULE_ID,
     CharacterTier,
@@ -41,7 +43,7 @@ from packages.story_core.runtime_config import (
     get_outline_planning_settings,
     resolve_stage_runtime,
 )
-from packages.story_core.skill_packs import skill_pack_prompt_context
+from packages.story_core.skill_packs import ProjectSkill, skill_pack_prompt_context
 from packages.story_core.title_strategy import (
     build_chapter_title_guidance,
     select_adjacent_chapter_titles,
@@ -449,6 +451,8 @@ class PlanningOpeningDirection(_PlanningInput):
 
 class OutlinePlanningBrief(_PlanningInput):
     novel_type_id: str = Field(min_length=1, max_length=100)
+    publication_platform_id: PublicationPlatformId | None = Field(default=None, exclude_if=lambda value: value is None)
+    reader_channel_id: ReaderChannelId | None = Field(default=None, exclude_if=lambda value: value is None)
     title: str = Field(default="", max_length=120)
     overall_context: dict[str, Any] = Field(default_factory=dict)
     opening_direction: PlanningOpeningDirection
@@ -467,7 +471,25 @@ class OutlinePlanningBrief(_PlanningInput):
     unresolved_foreshadowing: list[Any] = Field(default_factory=list)
     character_current_states: list[dict[str, Any]] = Field(default_factory=list)
     enabled_skill_ids: list[str] = Field(default_factory=list)
+    project_skills: list[ProjectSkill] = Field(default_factory=list)
     enabled_skill_module_ids: list[str] | None = None
+
+    def skills_for(self, *purposes: str, genre_id: str = "") -> dict[str, Any]:
+        if not self.enabled_skill_ids and not self.project_skills:
+            return {}
+        stages = {}
+        for purpose in purposes:
+            outline = purpose == "outline"
+            modules = skill_pack_prompt_context(
+                self.enabled_skill_ids, enabled_module_ids=self.enabled_skill_module_ids,
+                project_skills=self.project_skills, purpose=purpose, include_examples=True,
+                genre_id=genre_id or self.novel_type_id, compact=True,
+                max_chars_per_pack=3600 if outline else _CHAPTER_SKILL_CONTEXT_MAX_CHARS,
+                max_serialized_chars=_OUTLINE_SKILL_LIST_MAX_CHARS if outline else _CHAPTER_SKILL_LIST_MAX_CHARS,
+            )
+            if modules:
+                stages[purpose] = modules
+        return {"skill_context": stages} if stages else {}
 
 
 class GeneratedChapterWindow(_PlanningInput):
@@ -1025,7 +1047,9 @@ class LLMOutlinePlanningGenerator:
         runtime = self._runtime_resolver("planner")
         context = {
             "generation_phase": "automatic_ending_blueprint",
-            "canon": validated.model_dump(mode="json"),
+            "outline_wording": OUTLINE_EVENT_GUIDANCE,
+            "canon": validated.model_dump(mode="json", exclude={"project_skills"}),
+            **validated.skills_for("outline"),
             "constraints": constraints, "guidance": guidance,
             "output_schema": EndingBlueprint.model_json_schema(),
         }
@@ -1091,8 +1115,14 @@ class LLMOutlinePlanningGenerator:
             previous = None
             required_start_chapter = 1
             is_bootstrap = True
+        platform = publication_platform_context(
+            validated.publication_platform_id, "planning", reader_channel_id=validated.reader_channel_id,
+            chapter_number=required_start_chapter if required_start_chapter > 3 else None,
+        )
         context = {
             "generation_phase": "next_volume",
+            **validated.skills_for("outline"),
+            **({"publication_platform": platform} if platform else {}),
             "title": validated.title,
             "novel_type_id": validated.novel_type_id,
             "overall": overall,
@@ -1127,6 +1157,7 @@ class LLMOutlinePlanningGenerator:
             "guidance": normalized_guidance,
             "output_schema": ArcOutline.model_json_schema(),
             "validation_rules": [
+                OUTLINE_EVENT_GUIDANCE,
                 "Return exactly one volume object; do not return chapters or character cards.",
                 "start_chapter must equal required_start_chapter.",
                 "A non-bootstrap, non-final volume must cover at least 50 chapters; the bootstrap volume may be any length the user requested.",
@@ -1489,8 +1520,14 @@ class LLMOutlinePlanningGenerator:
             for name, first_appearance in all_character_first_appearances.items()
             if first_appearance <= 0 or first_appearance <= batch_end
         }
+        platform = publication_platform_context(
+            validated.publication_platform_id, "planning", reader_channel_id=validated.reader_channel_id,
+            chapter_number=chapter_numbers[0] if chapter_numbers[0] > 3 else None,
+        )
         context = {
             "generation_phase": "volume_chapter_batch",
+            **validated.skills_for("chapter_plan", genre_id=genre_id),
+            **({"publication_platform": platform} if platform else {}),
             "title": validated.title,
             "novel_type_id": genre_id,
             "volume": deepcopy(volume),
@@ -1533,14 +1570,21 @@ class LLMOutlinePlanningGenerator:
                 include_attribute_allocation=attribute_allocation_enabled,
             ),
             "validation_rules": [
+                OUTLINE_EVENT_GUIDANCE,
                 "Return exactly the target_chapter_numbers in order.",
                 "Cost may be empty or 无新增代价. Distinguish existing injuries, ordinary time/resource costs, and new danger; do not invent losses for a teaching, handover, recovery, or payoff chapter. Preserve its emotional_change, including patience, relief, trust, or satisfaction.",
                 "Use the fixed volume and story nodes; do not redesign arcs or volume boundaries.",
-                "Every cast entry must use a name from committed_context.known_character_names; do not invent unnamed roles or new people here.",
+                (
+                    "This manuscript has no character roster. Use concrete names supported by the "
+                    "volume, existing outlines and confirmed story. Plan only the people needed in "
+                    "these chapters. These outlines do not establish character cards or confirmed facts."
+                    if (committed_context or {}).get("cast_from_chapter_context")
+                    else "Every cast entry must use a name from committed_context.known_character_names; do not invent unnamed roles or new people here."
+                ),
                 "Do not use a character before the chapter listed in committed_context.character_first_appearances.",
                 "Carry forward previous_batch_endings and committed_context.",
                 "Use adjacent_chapters as fixed handoff context for sparse gaps.",
-                "The final batch must satisfy required_volume_ending.",
+                "Fulfill required_volume_ending only when volume.end_chapter is in target_chapter_numbers. Earlier chapters stay within their assigned story nodes.",
             ],
         }
         def complete_batch(
@@ -1961,6 +2005,7 @@ class LLMOutlinePlanningGenerator:
             validation_rules.extend(power_contract_rules)
             validation_rules.extend(
                 [
+                    OUTLINE_EVENT_GUIDANCE,
                     "Chapter fields must use neutral event planning, not finished prose, similes, camera directions, sensory-density instructions, or stock emotional gestures.",
                     "must_include may lock only plot facts, objects, actions, information, or results; it must not prescribe prose style, graphic injury detail, gore intensity, or repeated sensory description.",
                     "Arcs are complete book volumes, not short plot beats. Every non-final volume must span at least 50 chapters; only the actual closing volume may be shorter.",
@@ -2032,9 +2077,14 @@ class LLMOutlinePlanningGenerator:
             chapter_title_strategy = build_chapter_title_guidance(
                 effective_novel_type_id
             )
+            platform = publication_platform_context(
+                validated.publication_platform_id, "planning", reader_channel_id=validated.reader_channel_id,
+                chapter_number=target_chapter_numbers[0] if target_chapter_numbers[0] > 3 else None,
+            )
             prompt_context = {
                 "mode": mode,
                 **genre_context,
+                **({"publication_platform": platform} if platform else {}),
                 "title": validated.title,
                 "overall_context": validated.overall_context,
                 "opening_direction": validated.opening_direction.model_dump(mode="json"),
@@ -2063,43 +2113,12 @@ class LLMOutlinePlanningGenerator:
                 ),
                 "validation_rules": validation_rules,
             }
-            outline_skill_context = (
-                skill_pack_prompt_context(
-                    validated.enabled_skill_ids,
-                    enabled_module_ids=validated.enabled_skill_module_ids,
-                    purpose="outline",
-                    include_examples=True,
-                    genre_id=effective_novel_type_id,
-                    max_chars_per_pack=3600,
-                    compact=True,
-                    max_serialized_chars=_OUTLINE_SKILL_LIST_MAX_CHARS,
-                )
-                if validated.enabled_skill_ids
-                else []
-            )
-            chapter_skill_context = (
-                skill_pack_prompt_context(
-                    validated.enabled_skill_ids,
-                    enabled_module_ids=validated.enabled_skill_module_ids,
-                    purpose="chapter_plan",
-                    include_examples=True,
-                    genre_id=effective_novel_type_id,
-                    max_chars_per_pack=_CHAPTER_SKILL_CONTEXT_MAX_CHARS,
-                    compact=True,
-                    max_serialized_chars=_CHAPTER_SKILL_LIST_MAX_CHARS,
-                )
-                if validated.enabled_skill_ids
-                else []
-            )
-            skill_method_guard = ""
-            stage_skill_context: dict[str, Any] = {}
-            if outline_skill_context:
-                stage_skill_context["outline"] = outline_skill_context
-            if chapter_skill_context:
-                stage_skill_context["chapter_plan"] = chapter_skill_context
-            if stage_skill_context:
-                prompt_context["skill_context"] = stage_skill_context
-                skill_method_guard = _OUTLINE_SKILL_GUARD
+            skills = validated.skills_for("outline", "chapter_plan", genre_id=effective_novel_type_id)
+            prompt_context.update(skills)
+            stages = skills.get("skill_context", {})
+            outline_skill_context = stages.get("outline")
+            chapter_skill_context = stages.get("chapter_plan")
+            skill_method_guard = _OUTLINE_SKILL_GUARD if skills else ""
             if power_system:
                 prompt_context["power_system"] = power_system
             dual_line_prompt = (
@@ -2566,6 +2585,7 @@ class LLMOutlinePlanningGenerator:
 
                 chapter_context = {
                     "generation_phase": "chapters",
+                    **({"publication_platform": platform} if platform else {}),
                     "title": validated.title,
                     "novel_type_id": effective_novel_type_id,
                     "opening_direction": validated.opening_direction.model_dump(mode="json"),
@@ -2588,6 +2608,7 @@ class LLMOutlinePlanningGenerator:
                     ],
                     "genre_trope_templates": trope_candidates,
                     "chapter_outline_template": outline_template.get("chapter", {}),
+                    "outline_wording": OUTLINE_EVENT_GUIDANCE,
                     "chapter_title_strategy": chapter_title_strategy,
                     "previous_chapter_titles": previous_chapters,
                     "existing_window_chapter_titles": adjacent_existing_chapters,

@@ -55,6 +55,7 @@ class EquipmentCard(BaseModel):
     owner: str = ""
     provenance: str = ""
     plot_function: str = ""
+    features: list[str] = Field(default_factory=list)
 
 
 class TechniqueCard(BaseModel):
@@ -76,4 +77,11 @@ class TechniqueCard(BaseModel):
     plot_function: str = ""
 
 
-__all__ = ["CharacterCard", "EquipmentCard", "TechniqueCard"]
+def item_feature_names(kind: str, attributes: dict[str, Any]) -> list[str]:
+    names = attributes.get("features")
+    if kind not in ("item", "equipment") or not isinstance(names, list):
+        return []
+    return [name.strip() for name in names if isinstance(name, str) and name.strip()]
+
+
+__all__ = ["CharacterCard", "EquipmentCard", "TechniqueCard", "item_feature_names"]

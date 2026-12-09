@@ -117,3 +117,20 @@ test("older responses without a mode flag retain null-based legacy behavior", as
     await expect(toggles.nth(index)).toBeChecked();
   }
 });
+
+test("the online slang toggle names its sources and explains when a chapter can skip them", async ({ page }) => {
+  const projectId = "ui-slang-sources";
+  const packId = "chinese-webnovel-skills";
+  await routeSkillsProject(page, projectId, {
+    ...projectResponse(projectId, [`${packId}::slang`], "explicit"),
+    enabled_skill_ids: [packId],
+  });
+  await page.route("**/skill-packs", (route) => route.fulfill({
+    json: [{ ...skillPack, skill_id: packId, modules: [{ module_id: "slang", title: "slang" }] }],
+  }));
+  await page.goto(`/projects/${projectId}/skills`);
+  const module = page.locator(".ws-skill-module").filter({ has: page.getByText("联网融梗", { exact: true }) });
+  await expect(module.getByRole("checkbox")).toBeChecked();
+  await expect(module).toContainText("梗吧词典月榜和 RSS");
+  await expect(module).toContainText("全章可以不用");
+});

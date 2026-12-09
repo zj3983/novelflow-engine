@@ -6,21 +6,22 @@ from copy import deepcopy
 from hashlib import sha256
 from typing import Any
 
+from packages.story_core.chapter_continuity import build_continuity_interface
+from packages.story_core.character_profiles import is_non_character_card, is_placeholder_character_name
+from packages.story_core.context.legacy_adapter import legacy_active_characters
 from packages.story_core.elastic_outline import completed_closing_volume, outline_window_status
 from packages.story_core.outline_extension_readiness import inspect_outline_extension_readiness
 from packages.story_core.outline_generation_checkpoints import OutlineCheckpointStore
 from packages.story_core.outline_planning import CHAPTER_SOP_MODULE_ID
-from packages.story_core.outline_planning_generation import validate_next_volume
+from packages.story_core.outline_planning_generation import OutlinePlanningBrief, validate_next_volume
 from packages.story_core.outline_rolling import validate_rolling_batch
 from packages.story_core.outline_rolling_store import RollingOutlineStore
-from packages.story_core.persistence.project_locking import with_project_update_lock
-from packages.story_core.skill_packs import (
-    resolve_enabled_skill_ids,
-    resolve_enabled_skill_module_ids,
-)
+from packages.story_core.persistence.project_locking import project_update_lock, with_project_update_lock
 from packages.story_core.volume_detail_checkpoints import VolumeDetailCheckpointStore
 from packages.story_core.volume_outline import (
+    CHAPTER_WINDOW_SIZE,
     find_volume_for_chapter,
+    usable_chapter_outlines,
     volume_detail_batches_for_missing,
 )
 
@@ -165,7 +166,7 @@ class VolumeOutlineWorkflowMixin:
         ).hexdigest()
 
     def volume_workflow_status(self, target_chapter: int) -> dict[str, Any]:
-        """Return the stable plan/detail gate for one requested chapter."""
+        """Report whole-volume coverage and the prose readiness of one chapter."""
 
         if (
             not isinstance(target_chapter, int)
@@ -187,6 +188,7 @@ class VolumeOutlineWorkflowMixin:
                 "next_action": "review_ending",
                 "volume_id": str(closing_volume["id"]),
                 "volume_range": [int(closing_volume["start_chapter"]), int(closing_volume["end_chapter"])],
+                "window_missing_chapters": [],
             }
         volume = find_volume_for_chapter(outline.get("arcs", []), target_chapter)
         if volume is None:
@@ -198,67 +200,241 @@ class VolumeOutlineWorkflowMixin:
                 "next_action": "design_next_volume",
                 "volume_id": None,
                 "volume_range": None,
+                "window_missing_chapters": [],
             }
 
         start = int(volume["start_chapter"])
         end = int(volume["end_chapter"])
-        detailed = {
-            int(item["chapter_number"])
-            for item in outline.get("chapters", [])
-            if isinstance(item, dict)
-            and isinstance(item.get("chapter_number"), int)
-            and not isinstance(item.get("chapter_number"), bool)
-            and start <= int(item["chapter_number"]) <= end
-        }
-        rolling = RollingOutlineStore(self.root).read_rolling_outline() or {}
-        detailed.update(
-            int(item["chapter_number"])
-            for item in rolling.get("chapters", [])
-            if isinstance(item, dict)
-            and isinstance(item.get("chapter_number"), int)
-            and not isinstance(item.get("chapter_number"), bool)
-            and start <= int(item["chapter_number"]) <= end
-        )
-        expected = set(range(start, end + 1))
-        if detailed == expected:
-            status = "detail_complete"
-            detail_status = "detail_complete"
-            next_action = "generate_prose"
+        detailed = {n for n in self.usable_chapter_outlines(outline) if start <= n <= end}
+        if len(detailed) == end - start + 1:
+            status, detail_status = "detail_complete", "detail_complete"
         elif detailed:
-            status = "detail_partial"
-            detail_status = "partial"
-            next_action = "generate_volume_detail"
+            status, detail_status = "detail_partial", "partial"
         else:
-            status = "volume_plan_ready"
-            detail_status = "missing"
-            next_action = "generate_volume_detail"
+            status, detail_status = "volume_plan_ready", "missing"
         return {
             "schema_version": "volume-workflow/v1",
             "target_chapter": target_chapter,
             "status": status,
             "detail_status": detail_status,
-            "next_action": next_action,
+            "next_action": "generate_prose" if target_chapter in detailed else "generate_chapter_window",
             "volume_id": str(volume["id"]),
             "volume_range": [start, end],
+            "window_missing_chapters": [
+                n for n in range(target_chapter, min(end + 1, target_chapter + CHAPTER_WINDOW_SIZE))
+                if n not in detailed
+            ],
         }
 
+    def usable_chapter_outlines(self, outline: dict[str, Any]) -> dict[int, dict[str, Any]]:
+        canonical = self._read_json(self.story_system_dir / "outline.json", {}) or {}
+        rolling = RollingOutlineStore(self.root).read_rolling_outline() or {}
+        return usable_chapter_outlines(canonical, outline, rolling)
+
     def require_volume_detail_for_prose(self, target_chapter: int) -> dict[str, Any]:
-        """Require a complete volume detail outline before any prose model call."""
+        """Require an outline with plot content for the chapter being written."""
 
         workflow = self.volume_workflow_status(target_chapter)
         status = str(workflow.get("status") or "")
-        volume_id = str(workflow.get("volume_id") or "").strip()
-        if status == "detail_complete":
-            return workflow
         if status == "ending_reached":
             raise ValueError("ending_chapter_reached")
         if status == "volume_missing":
             raise ValueError(f"next_volume_required:{target_chapter}")
-        if status == "volume_plan_ready":
-            raise ValueError(f"volume_detail_required:{volume_id}")
-        if status == "detail_partial":
-            raise ValueError(f"volume_detail_incomplete:{volume_id}")
+        if workflow["next_action"] == "generate_prose":
+            return workflow
+        if status in {"volume_plan_ready", "detail_partial"}:
+            raise ValueError(f"chapter_outline_required:{target_chapter}")
         raise ValueError(f"invalid_volume_workflow_status:{status or 'missing'}")
+
+    def generate_chapter_window(self, generator: Any, *, guidance: str = "") -> dict[str, Any]:
+        """Fill the next unwritten chapter and up to three successors in its volume."""
+        # Window jobs share a queue while authors keep reading, editing and confirming chapters.
+        with project_update_lock(self.story_system_dir / "outline-generation"):
+            while True:
+                result = self._fill_current_chapter_window(generator, guidance=guidance)
+                if result is not None:
+                    return result
+
+    def _fill_current_chapter_window(self, generator: Any, *, guidance: str) -> dict[str, Any] | None:
+        from packages.story_core.opening_build.runtime import reject_legacy_generation
+
+        with project_update_lock(self.root):
+            reject_legacy_generation(self)
+            target = int(self.persisted_state().get("current_chapter") or 0) + 1
+            workflow = self.volume_workflow_status(target)
+        if workflow["status"] == "ending_reached":
+            raise ValueError("ending_chapter_reached")
+        if workflow["status"] == "volume_missing":
+            raise ValueError(f"next_volume_required:{target}")
+        start, end = workflow["volume_range"]
+        window_end = min(end, target + CHAPTER_WINDOW_SIZE - 1)
+        missing = workflow["window_missing_chapters"]
+        written = []
+        if missing:
+            rolling_store = RollingOutlineStore(self.root)
+            try:
+                if not hasattr(generator, "generate_chapter_batch"):
+                    raise ValueError("volume_detail_generator_required")
+                brief = self._planning_brief()
+                details = self.usable_chapter_outlines(brief.existing_outline)
+                volume = find_volume_for_chapter(brief.existing_outline["arcs"], target)
+                brief = self._brief_with_chapter_outlines(brief, details)
+                if not brief.existing_character_names:
+                    brief = self._window_cast_from_existing_story(brief, window_end)
+                neighbors = {n for chapter in missing for n in (chapter - 1, chapter + 1)}
+                previous = self.chapter_store.read_chapter(target - 1) if target > 1 else None
+                context = build_continuity_interface(target, previous=previous, next_chapter=None)
+                if not brief.existing_character_names:
+                    context["cast_from_chapter_context"] = True
+                partial_rows = [
+                    {key: value for key, value in row.items() if value}
+                    for row in brief.existing_outline["chapters"] if row["chapter_number"] in missing
+                ]
+                if partial_rows:
+                    context["existing_target_notes"] = partial_rows
+                generated = self._generate_detail_batch(
+                    generator, brief,
+                    volume=volume, chapter_numbers=missing, previous_batches=[],
+                    adjacent_chapters=[details[n] for n in sorted(neighbors & details.keys())],
+                    first_appearance_by_name=self._first_appearances_for_volume_detail(brief),
+                    extra_context=context,
+                    guidance=guidance.strip(),
+                )
+                with project_update_lock(self.root):
+                    reject_legacy_generation(self)
+                    if int(self.persisted_state().get("current_chapter") or 0) + 1 != target:
+                        return None
+                    latest_outline = self.project_outline()
+                    if find_volume_for_chapter(latest_outline["arcs"], target) != volume:
+                        return None
+                    latest_details = self.usable_chapter_outlines(latest_outline)
+                    if any(
+                        latest_details.get(n) != details.get(n)
+                        for n in neighbors.union(range(target, window_end + 1))
+                    ):
+                        return None
+                    written = rolling_store.apply_rolling_batch(
+                        chapters=[self._generated_detail_to_rolling_chapter(chapter) for chapter in generated],
+                        expected_chapter_numbers=missing, volume_range=(start, end),
+                        require_chapter_contracts=self._requires_chapter_contracts(brief),
+                    )
+                    workflow = self.volume_workflow_status(target)
+            except Exception as exc:
+                with project_update_lock(self.root):
+                    if int(self.persisted_state().get("current_chapter") or 0) + 1 != target:
+                        return None
+                    pending = self.volume_workflow_status(target)["window_missing_chapters"]
+                    failed = [n for n in missing if n in pending]
+                    if not failed:
+                        return None
+                    rolling_store.append_fill_log(
+                        chapter_numbers=failed, volume_range=(start, end), status="failed",
+                        error=str(exc)[:500],
+                    )
+                raise
+
+        total = window_end - target + 1
+        return {
+            "schema_version": "chapter-window-generation/v1",
+            "target_chapter": target,
+            "volume_id": workflow["volume_id"],
+            "volume_range": [start, end],
+            "window_range": [target, window_end],
+            "generated_chapter_numbers": written,
+            "completed_chapters": total - len(workflow["window_missing_chapters"]),
+            "total_chapters": total,
+            "workflow": workflow,
+        }
+
+    @staticmethod
+    def _brief_with_chapter_outlines(
+        brief: OutlinePlanningBrief, details: dict[int, dict[str, Any]],
+    ) -> OutlinePlanningBrief:
+        chapters = {row["chapter_number"]: row for row in brief.existing_outline.get("chapters", [])}
+        chapters.update(details)
+        return brief.model_copy(update={"existing_outline": {
+            **brief.existing_outline, "chapters": [chapters[n] for n in sorted(chapters)],
+        }})
+
+    def _window_cast_from_existing_story(
+        self, brief: OutlinePlanningBrief, window_end: int,
+    ) -> OutlinePlanningBrief:
+        """Recover named participants for older books that have no workbench character cards."""
+        cards = {
+            card["name"]: {key: card[key] for key in ("name", "role", "first_appearance") if key in card}
+            for card in legacy_active_characters(self.story_system_dir)
+            if isinstance(card, dict) and card.get("name") and not is_non_character_card(card)
+        }
+        for number in range(max(1, brief.current_chapter - 2), brief.current_chapter + 1):
+            chapter = self._read_json(self.story_system_dir / "chapters" / f"{number:04d}.json", {}) or {}
+            for name in self._character_names_in_chapter({}, chapter):
+                cards.setdefault(name, {"name": name})
+        for row in brief.existing_outline["chapters"]:
+            if row["chapter_number"] > window_end:
+                continue
+            for member in row.get("cast") or []:
+                name = member.get("name") if isinstance(member, dict) else member
+                if isinstance(name, str) and name.strip() and not is_placeholder_character_name(name):
+                    cards.setdefault(name, {"name": name, "first_appearance": row["chapter_number"]})
+        return brief.model_copy(update={"existing_characters": list(cards.values()), "existing_character_names": list(cards)})
+
+    def _first_appearances_for_volume_detail(self, brief: OutlinePlanningBrief) -> dict[str, int]:
+        return {
+            str(card["name"]).strip(): int(card.get("first_appearance") or 0)
+            for card in [*brief.existing_characters, *self.project().get("character_profiles", [])]
+            if isinstance(card, dict) and str(card.get("name") or "").strip()
+        }
+
+    @staticmethod
+    def _requires_chapter_contracts(brief: OutlinePlanningBrief) -> bool:
+        modules = brief.enabled_skill_module_ids
+        if modules is None:
+            return CHAPTER_SOP_MODULE_ID.split("::", 1)[0] in brief.enabled_skill_ids
+        return CHAPTER_SOP_MODULE_ID in modules
+
+    def _generate_detail_batch(
+        self, generator: Any, brief: OutlinePlanningBrief, *, volume: dict[str, Any],
+        chapter_numbers: list[int], previous_batches: list[dict[str, Any]],
+        adjacent_chapters: list[dict[str, Any]], first_appearance_by_name: dict[str, int],
+        guidance: str, extra_context: dict[str, Any] | None = None,
+    ) -> list[Any]:
+        extra_context = extra_context or {}
+        correcting_cast = False
+        while True:
+            generated = generator.generate_chapter_batch(
+                brief, volume=deepcopy(volume), chapter_numbers=chapter_numbers,
+                previous_batches=deepcopy(previous_batches), adjacent_chapters=deepcopy(adjacent_chapters),
+                committed_context={
+                    "world_facts": deepcopy(brief.world_facts),
+                    "continuity_facts": deepcopy(brief.continuity_facts),
+                    "committed_facts": deepcopy(brief.committed_facts),
+                    **deepcopy(extra_context),
+                },
+                guidance=guidance,
+            )
+            chapters = list(generated.chapters)
+            if [chapter.chapter_number for chapter in chapters] != chapter_numbers:
+                raise ValueError("generated_chapters_do_not_match_target_batch")
+            known_names = set(brief.existing_character_names)
+            if extra_context.get("cast_from_chapter_context"):
+                known_names.update(
+                    name for chapter in chapters for name in chapter.cast
+                    if name.strip() and not is_placeholder_character_name(name)
+                )
+            try:
+                self._validate_volume_detail_cast(
+                    chapters, known_character_names=known_names,
+                    first_appearance_by_name=first_appearance_by_name,
+                )
+                return chapters
+            except ValueError as exc:
+                if correcting_cast or not str(exc).startswith(
+                    ("missing_character_card:", "character_appears_before_card:")
+                ):
+                    raise
+                correcting_cast = True
+                guidance = (guidance + "\nCorrect this cast validation error without changing "
+                            f"the fixed volume or story nodes: {exc}").strip()
 
     @with_project_update_lock
     def design_next_volume(
@@ -291,7 +467,7 @@ class VolumeOutlineWorkflowMixin:
             return {
                 "schema_version": "volume-design/v1",
                 "status": "volume_plan_ready",
-                "next_action": "generate_volume_detail",
+                "next_action": self.volume_workflow_status(target_chapter)["next_action"],
                 "volume_id": str(existing["id"]),
                 "volume_range": [
                     int(existing["start_chapter"]),
@@ -371,7 +547,7 @@ class VolumeOutlineWorkflowMixin:
         return {
             "schema_version": "volume-design/v1",
             "status": "volume_plan_ready",
-            "next_action": "generate_volume_detail",
+            "next_action": "generate_chapter_window",
             "volume_id": volume.id,
             "volume_range": [volume.start_chapter, volume.end_chapter],
             "created": True,
@@ -412,26 +588,9 @@ class VolumeOutlineWorkflowMixin:
         end = int(volume["end_chapter"])
         volume_range = (start, end)
 
-        legacy_chapter_map = {
-            int(chapter["chapter_number"]): dict(chapter)
-            for chapter in outline.get("chapters", [])
-            if isinstance(chapter, dict)
-            and isinstance(chapter.get("chapter_number"), int)
-            and not isinstance(chapter.get("chapter_number"), bool)
-            and start <= int(chapter["chapter_number"]) <= end
-        }
         rolling_store = RollingOutlineStore(self.root)
-        rolling_outline = rolling_store.read_rolling_outline() or {}
-        rolling_chapter_map = {
-            int(chapter["chapter_number"]): dict(chapter)
-            for chapter in rolling_outline.get("chapters", [])
-            if isinstance(chapter, dict)
-            and isinstance(chapter.get("chapter_number"), int)
-            and not isinstance(chapter.get("chapter_number"), bool)
-            and start <= int(chapter["chapter_number"]) <= end
-        }
-        existing_chapter_map = {**legacy_chapter_map, **rolling_chapter_map}
-        existing_numbers = set(existing_chapter_map)
+        existing_chapter_map = self.usable_chapter_outlines(outline)
+        existing_numbers = {n for n in existing_chapter_map if start <= n <= end}
         missing_batches = volume_detail_batches_for_missing(
             start,
             end,
@@ -492,17 +651,8 @@ class VolumeOutlineWorkflowMixin:
                 volume_id=normalized_volume_id,
                 volume_fingerprint=volume_fingerprint,
             )
-        enabled_module_ids = resolve_enabled_skill_module_ids(
-            self.project(), self.state()
-        )
-        enabled_skill_ids = resolve_enabled_skill_ids(self.project(), self.state())
-        require_chapter_contracts = (
-            enabled_module_ids is None
-            and CHAPTER_SOP_MODULE_ID.split("::", 1)[0] in enabled_skill_ids
-        ) or CHAPTER_SOP_MODULE_ID in {
-            str(module_id).strip()
-            for module_id in (enabled_module_ids or [])
-        }
+        brief = self._brief_with_chapter_outlines(self._planning_brief(), existing_chapter_map)
+        require_chapter_contracts = self._requires_chapter_contracts(brief)
         outline_version = sha256(
             json.dumps(
                 {
@@ -567,40 +717,7 @@ class VolumeOutlineWorkflowMixin:
             for batch in manifest["batches"]
             if batch["id"] in completed_payloads
         ]
-        brief = self._planning_brief()
-        if rolling_outline and rolling_outline.get("chapters"):
-            existing_outline_copy = deepcopy(brief.existing_outline)
-            existing_chapters_by_num = {
-                int(c["chapter_number"]): dict(c)
-                for c in existing_outline_copy.get("chapters", [])
-                if isinstance(c, dict) and isinstance(c.get("chapter_number"), int)
-            }
-            for c in rolling_outline.get("chapters", []):
-                if isinstance(c, dict) and isinstance(c.get("chapter_number"), int):
-                    num = int(c["chapter_number"])
-                    if num not in existing_chapters_by_num:
-                        existing_chapters_by_num[num] = dict(c)
-            existing_outline_copy["chapters"] = [
-                existing_chapters_by_num[num] for num in sorted(existing_chapters_by_num)
-            ]
-            brief = brief.model_copy(update={"existing_outline": existing_outline_copy})
-        known_character_names = {
-            str(name).strip()
-            for name in brief.existing_character_names
-            if str(name).strip()
-        }
-        first_appearance_by_name = {
-            str(card.get("name") or "").strip(): int(
-                card.get("first_appearance") or 0
-            )
-            for card in self.project().get("character_profiles", [])
-            if isinstance(card, dict) and str(card.get("name") or "").strip()
-        }
-        committed_context = {
-            "world_facts": deepcopy(brief.world_facts),
-            "continuity_facts": deepcopy(brief.continuity_facts),
-            "committed_facts": deepcopy(brief.committed_facts),
-        }
+        first_appearance_by_name = self._first_appearances_for_volume_detail(brief)
 
         while True:
             batch = checkpoints.next_incomplete_batch()
@@ -635,51 +752,11 @@ class VolumeOutlineWorkflowMixin:
             )
             checkpoints.running(batch_id)
             try:
-                cast_correction = ""
-                generated_chapters: list[Any] = []
-                for cast_attempt in range(2):
-                    batch_guidance = normalized_guidance
-                    if cast_correction:
-                        batch_guidance = "\n".join(
-                            item
-                            for item in (
-                                normalized_guidance,
-                                "Correct this cast validation error without changing the fixed volume or story nodes: "
-                                + cast_correction,
-                            )
-                            if item
-                        )
-                    generated = generator.generate_chapter_batch(
-                        brief,
-                        volume=deepcopy(volume),
-                        chapter_numbers=chapter_numbers,
-                        previous_batches=deepcopy(previous_batches),
-                        adjacent_chapters=deepcopy(adjacent_chapters),
-                        committed_context=deepcopy(committed_context),
-                        guidance=batch_guidance,
-                    )
-                    generated_chapters = list(getattr(generated, "chapters", []))
-                    actual_numbers = [
-                        int(chapter.chapter_number)
-                        for chapter in generated_chapters
-                    ]
-                    if actual_numbers != chapter_numbers:
-                        raise ValueError("generated_chapters_do_not_match_target_batch")
-                    try:
-                        self._validate_volume_detail_cast(
-                            generated_chapters,
-                            known_character_names=known_character_names,
-                            first_appearance_by_name=first_appearance_by_name,
-                        )
-                        break
-                    except ValueError as exc:
-                        detail = str(exc)
-                        if cast_attempt == 0 and detail.startswith(
-                            ("missing_character_card:", "character_appears_before_card:")
-                        ):
-                            cast_correction = detail
-                            continue
-                        raise
+                generated_chapters = self._generate_detail_batch(
+                    generator, brief, volume=volume, chapter_numbers=chapter_numbers,
+                    previous_batches=previous_batches, adjacent_chapters=adjacent_chapters,
+                    first_appearance_by_name=first_appearance_by_name, guidance=normalized_guidance,
+                )
                 handoff = self._validate_volume_detail_handoff(
                     batch_id=batch_id,
                     chapter_numbers=chapter_numbers,
@@ -767,7 +844,7 @@ class VolumeOutlineWorkflowMixin:
             try:
                 self._validate_volume_detail_cast(
                     list(payload.get("chapters") or []),
-                    known_character_names=known_character_names,
+                    known_character_names=set(brief.existing_character_names),
                     first_appearance_by_name=first_appearance_by_name,
                 )
                 self._validate_volume_detail_handoff(

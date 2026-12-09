@@ -22,6 +22,28 @@ from packages.story_core.file_project_store import ChapterQualityError, FileProj
 from packages.story_core.generation_progress import generation_progress
 
 
+@pytest.mark.parametrize("prefixed", [False, True])
+def test_confirmation_accepts_file_project_id_alias_before_review_gate(tmp_path, prefixed):
+    store = FileProjectStore(tmp_path)
+    candidate = CandidateDraft.create(
+        project_id=("file:" if prefixed else "") + tmp_path.name,
+        chapter_number=1, body="尚未复核的修订稿。",
+    )
+    candidate.review_binding = {"state": "unchecked"}
+    store.candidate_store.save(candidate)
+    with pytest.raises(ValueError, match="candidate_review_required"):
+        store.confirm_candidate(candidate.candidate_id)
+    assert store.candidate_store.get(candidate.candidate_id).status == "pending"
+
+
+def test_confirmation_rejects_another_project_id(tmp_path):
+    store = FileProjectStore(tmp_path)
+    candidate = CandidateDraft.create(project_id="file:another-project", chapter_number=1, body="其他作品。")
+    store.candidate_store.save(candidate)
+    with pytest.raises(FileNotFoundError, match="candidate_not_found"):
+        store.confirm_candidate(candidate.candidate_id)
+
+
 def _seed_candidate(
     store: FileProjectStore,
     *,

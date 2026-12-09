@@ -1235,6 +1235,7 @@ export type ImportedMonsterProfile = {
 };
 
 export type CreateProjectRequest = {
+  project_skills?: ProjectSkill[];
   project_id: string;
   title: string;
   source_path?: string;
@@ -1269,7 +1270,16 @@ export type ProjectStatus = "draft" | "outlining" | "writing" | "reviewing" | "s
 export type ProjectLifecycle = "active" | "archived" | "trashed";
 export type SkillModuleSelectionMode = "legacy_all" | "explicit";
 
+export type ProjectSkill = {
+  id: string;
+  title: string;
+  purpose: "outline" | "chapter_plan" | "writer" | "reviewer";
+  instructions: string;
+  enabled: boolean;
+};
+
 export type UpdateProjectRequest = {
+  project_skills?: ProjectSkill[];
   title?: string;
   source_path?: string;
   seed_outline?: string;
@@ -1300,9 +1310,25 @@ export type ProjectSummary = {
   trashed_at?: string;
 };
 
+export type ReaderChannelId = "male" | "female";
+
+export type PublicationPlatform = {
+  id: string;
+  name: string;
+  description: string;
+  example: string;
+  reader_focus?: Record<ReaderChannelId, string>;
+  opening_chapters?: string[];
+};
+
 export type ProjectResponse = {
+  project_skills?: ProjectSkill[];
   project_id: string;
   title: string;
+  publication_platform_id?: string | null;
+  publication_platform?: PublicationPlatform | null;
+  reader_channel?: { id: ReaderChannelId; name: string } | null;
+  target_chapter_words?: number | null;
   source_path: string;
   seed_outline: string;
   world_summary: string;
@@ -1330,6 +1356,9 @@ export type NewFileProjectRequest = {
   mode: "blank" | "inspiration";
   title: string;
   novel_type_id: string;
+  publication_platform_id?: string;
+  reader_channel_id?: ReaderChannelId;
+  target_chapter_words?: number;
   idea: string;
   narrative_enhancement_ids?: string[];
 };
@@ -1388,6 +1417,9 @@ export type OpeningSetup = {
     schema_version: "opening-brief/v1";
     mode: "blank" | "inspiration";
     novel_type_id: string;
+    publication_platform_id?: string | null;
+    reader_channel_id?: ReaderChannelId | null;
+    target_chapter_words?: number | null;
     idea: string;
     working_title: string;
   };
@@ -1589,9 +1621,14 @@ export type ProjectChapterOutline = {
   payoff: string;
   ending_hook: string;
   cast: string[];
+  numeric_plan?: Record<string, unknown>;
   opponent_response: string;
   emotional_change: string;
   gain_or_loss: string;
+  scene_chain?: Array<Partial<Record<"location" | "pov" | "goal" | "obstacle" | "action" | "change" | "next", string>>>;
+  must_include?: string[];
+  payoff_contract?: Partial<Record<"need" | "pressure" | "hidden_advantage" | "concrete_reward", string>> | null;
+  chapter_sop?: Partial<Record<"opening_carry" | "mid_feedback" | "turn" | "ending_hook", string>> | null;
 };
 
 export type RollingOutlineScene = {
@@ -1621,6 +1658,9 @@ export type RollingOutlineChapter = {
   state_delta: string;
   source?: string;
   edit_version?: string;
+  has_plot_detail?: boolean;
+  payoff_contract?: ProjectChapterOutline["payoff_contract"];
+  chapter_sop?: ProjectChapterOutline["chapter_sop"];
 };
 
 export type RollingOutline = {
@@ -1644,9 +1684,24 @@ export type VolumeWorkflowResponse = {
     | "review_ending"
     | "design_next_volume"
     | "generate_volume_detail"
+    | "generate_chapter_window"
     | "generate_prose";
   volume_id: string | null;
   volume_range: [number, number] | null;
+  window_missing_chapters?: number[];
+  opening?: { can_generate: boolean; message?: string };
+};
+
+export type ChapterWindowGenerationResponse = {
+  schema_version: "chapter-window-generation/v1";
+  target_chapter: number;
+  volume_id: string;
+  volume_range: [number, number];
+  window_range: [number, number];
+  generated_chapter_numbers: number[];
+  completed_chapters: number;
+  total_chapters: number;
+  workflow: VolumeWorkflowResponse;
 };
 
 export type VolumeDetailGenerationResponse = {
@@ -1668,7 +1723,7 @@ export type VolumeDetailGenerationResponse = {
 export type VolumeDesignResponse = {
   schema_version: "volume-design/v1";
   status: "volume_plan_ready";
-  next_action: "generate_volume_detail";
+  next_action: VolumeWorkflowResponse["next_action"];
   volume_id: string;
   volume_range: [number, number];
   created: boolean;
@@ -1839,18 +1894,16 @@ export type ChapterDirectionOptions = {
 
 export type RollingOutlineStatus = "present" | "missing" | "failed" | "legacy";
 
-export type RollingOutlinePayload = {
-  chapter_number?: number;
-  title?: string;
+export type RollingOutlinePayload = Partial<Omit<ProjectChapterOutline, "cast">> & {
   chapter_goal?: string;
   core_conflict?: string;
-  cast?: Array<{ name?: string; role?: string }>;
+  cast?: Array<string | { name?: string; role?: string }>;
   scenes?: Array<{ location?: string; action?: string; result?: string }>;
   gain?: string;
   cost?: string;
   foreshadowing?: string[];
   hook?: string;
-  state_delta?: Record<string, unknown>;
+  state_delta?: string | Record<string, unknown>;
   source?: string;
 };
 
@@ -2152,6 +2205,13 @@ export type DeleteStoryResponse = {
 
 export type StoryCharacter = StoryResponse["characters"][number];
 
+export type ProseSearchMatch = { chapter_number: number; text: string };
+
+export async function searchFileProjectProse(projectId: string, query: string): Promise<ProseSearchMatch[]> {
+  const result = await tryFetchJson(`${fileProjectPath(projectId)}/prose-search?q=${encodeURIComponent(query)}`, { method: "GET" });
+  return result.matches;
+}
+
 export async function fetchFileProjectCharacters(projectId: string): Promise<StoryCharacter[]> {
   return (await tryFetchJson(`${apiBase()}/file-projects/${encodeURIComponent(projectId)}/characters`, {
     method: "GET",
@@ -2413,6 +2473,7 @@ type MockStory = {
 };
 
 type MockProject = {
+  project_skills?: ProjectSkill[];
   project_id: string;
   title: string;
   source_path: string;
@@ -3975,6 +4036,10 @@ export async function createFileProject(payload: NewFileProjectRequest): Promise
   return normalizeProjectResponse(response) as NewFileProjectResponse;
 }
 
+export async function fetchPublicationPlatforms(): Promise<PublicationPlatform[]> {
+  return await tryFetchJson(`${apiBase()}/publication-platforms`, { method: "GET" });
+}
+
 export async function fetchOpeningSetup(projectId: string): Promise<OpeningSetup> {
   return (await tryFetchJson(`${fileProjectPath(projectId)}/opening-directions`, {
     method: "GET",
@@ -4098,6 +4163,7 @@ function mockCreateProject(payload: CreateProjectRequest): ProjectResponse {
     character_profiles: payload.character_profiles ?? [],
     relationship_graph: payload.relationship_graph ?? payload.world_blueprint?.relationship_graph ?? [],
     enabled_skill_ids: payload.enabled_skill_ids ?? [],
+    project_skills: payload.project_skills ?? [],
     enabled_skill_module_ids: payload.enabled_skill_module_ids ?? [],
     skill_module_selection_mode: "explicit",
     status: payload.active_story_id ? "simulating" : "draft",
@@ -4251,6 +4317,7 @@ function persistProjectIntoMockStore(project: ProjectResponse): ProjectResponse 
     character_profiles: clone(project.character_profiles ?? []),
     relationship_graph: clone(project.relationship_graph ?? project.world_blueprint?.relationship_graph ?? []),
     enabled_skill_ids: clone(project.enabled_skill_ids ?? []),
+    project_skills: clone(project.project_skills ?? []),
     enabled_skill_module_ids: clone(project.enabled_skill_module_ids ?? []),
     skill_module_selection_mode: project.skill_module_selection_mode,
     status: project.status,
@@ -4296,6 +4363,7 @@ function mockUpdateProject(projectId: string, payload: UpdateProjectRequest): Pr
     ...(payload.enabled_skill_ids !== undefined ? { enabled_skill_ids: payload.enabled_skill_ids } : {}),
     ...(payload.enabled_skill_module_ids !== undefined ? { enabled_skill_module_ids: payload.enabled_skill_module_ids } : {}),
     ...(payload.enabled_skill_module_ids !== undefined ? { skill_module_selection_mode: "explicit" as const } : {}),
+    ...(payload.project_skills !== undefined ? { project_skills: payload.project_skills } : {}),
     ...(payload.status !== undefined ? { status: payload.status } : {}),
     ...(payload.pipeline_stage !== undefined ? { pipeline_stage: payload.pipeline_stage } : {}),
     ...(payload.active_story_id !== undefined ? { active_story_id: payload.active_story_id } : {}),
@@ -4689,6 +4757,7 @@ export {
   fetchProjectOutline,
   fetchProjectRollingOutline,
   fetchVolumeWorkflow,
+  generateChapterWindow,
   generateProjectOutline,
   generateVolumeDetail,
   updateProjectForeshadowing,

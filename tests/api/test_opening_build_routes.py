@@ -1,6 +1,6 @@
 import json
 from copy import deepcopy
-from time import monotonic, sleep
+from dataclasses import replace
 import pytest
 from pathlib import Path
 from collections import Counter
@@ -20,14 +20,72 @@ from tests.api.test_build_workbench_edit_route import _wait_orchestration
 BASE = "/file-projects/generic_webnovel/build-graph"
 
 
-def test_expand_first_volume_and_continue_only_missing_tasks(tmp_path, monkeypatch):
+@pytest.mark.parametrize("confirm_while_planning", [False, True])
+def test_single_ready_chapter_can_be_written_while_later_outlines_run(tmp_path, monkeypatch, confirm_while_planning):
+    from tests.api.test_creation_product_routes import client_for
     from tests.story_core.test_opening_prose import prepared_store, FakeEngine
-    store = prepared_store(tmp_path, complete_volume=False)
+
+    store = prepared_store(tmp_path, initial_chapters=1)
     monkeypatch.setattr(file_projects, "_store_for", lambda _: store)
-    client = TestClient(app)
+    client = client_for(monkeypatch)
+    waiting, release = Event(), Event()
+    calls = []
+
+    def complete(_stage, request):
+        number = int(request.metadata["world_build_task"].removeprefix("chapter_outline_"))
+        calls.append(number)
+        if number == 3:
+            assert f'"confirmed_through": {2 if waiting.is_set() else 1}' in request.prompt
+        if number == 3 and not waiting.is_set():
+            waiting.set()
+            assert release.wait(30)
+        chapter = opening_payloads()["chapter_outline_3"]
+        chapter["chapter"].update(chapter_number=number, title=f"新书的线索{number}")
+        return SimpleNamespace(ok=True, text=json.dumps(chapter), provider="test", model="test", resolved_model="test")
+
+    monkeypatch.setattr(file_projects, "shuangwen_model_gateway", SimpleNamespace(complete_stage=complete))
+    assert runtime.settings(store)["chapter_count"] == 1
+    assert store.build_graph_store().read_artifact("chapter_outline_2") is None
+    candidate = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+    def confirm(candidate):
+        response = client.post(f"/file-projects/generic_webnovel/candidates/{candidate['candidate_id']}/confirm")
+        assert response.status_code == 200, response.text
+    confirm(candidate)
+    try:
+        assert waiting.wait(12)
+        assert store.build_graph_store().read_artifact("chapter_outline_3") is None
+        assert store.build_graph_store().read_artifact("chapter_outline_4") is None
+        assert store.project_outline()["chapters"][-1]["chapter_number"] == 2
+        view = client.get("/file-projects/generic_webnovel/product/build").json()
+        assert "开始写作" in {action["label"] for action in view["actions"]}
+        second = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+        if confirm_while_planning:
+            confirm(second)
+    finally:
+        release.set()
+    job = client.get(BASE + "/orchestrations/current").json()
+    done = _wait_orchestration(client, "generic_webnovel", job["job_id"])
+    assert done["status"] == "completed" and done["materialized"], done
+    assert calls == ([2, 3, 3, 4] if confirm_while_planning else [2, 3, 4])
+    if not confirm_while_planning:
+        confirm(second)
+    assert store.state()["current_chapter"] == 2
+    assert store.project_outline()["chapters"][-1]["chapter_number"] == 4
+
+
+def test_publish_three_at_a_time_and_preserve_written_chapters(tmp_path, monkeypatch):
+    from tests.api.test_creation_product_routes import client_for
+    from tests.story_core.test_opening_prose import prepared_store, FakeEngine
+    store = prepared_store(tmp_path, last_chapter=8)
+    monkeypatch.setattr(file_projects, "_store_for", lambda _: store)
+    client = client_for(monkeypatch)
     before = tree(store)
     initial = client.get(BASE).json()
     assert initial["opening_chapter_count"] == 3
+    screen_base = "/file-projects/generic_webnovel/product"
+    initial_screen = client.get(screen_base + "/build").json()
+    assert "开始写作" in {item["label"] for item in initial_screen["actions"]}
+    assert "补后续章纲" not in {item["label"] for item in initial_screen["actions"]}
     assert tree(store) == before
     assert client.post(BASE + "/opening/volume-detail", json={"expected_graph_revision": 0}).status_code == 409
     assert tree(store) == before
@@ -35,6 +93,7 @@ def test_expand_first_volume_and_continue_only_missing_tasks(tmp_path, monkeypat
     def complete(_stage, request):
         task_id = request.metadata["world_build_task"]
         calls.append(task_id)
+        assert "confirmed_through" in request.prompt
         number = int(task_id.removeprefix("chapter_outline_"))
         payload = deepcopy(opening_payloads()["chapter_outline_3"])
         payload["chapter"].update(chapter_number=number, title=f"线索推进{number}")
@@ -44,39 +103,140 @@ def test_expand_first_volume_and_continue_only_missing_tasks(tmp_path, monkeypat
     first = store.build_artifact("chapter_outline_1")
     response = client.post(BASE + "/opening/volume-detail", json={"expected_graph_revision": initial["graph_revision"]})
     assert response.status_code == 200, response.text
-    assert response.json()["opening_chapter_count"] == 50
+    assert response.json()["opening_chapter_count"] == 3
     assert calls == []
     assert store.build_graph_materialization() == marker
-    start = client.post(BASE + "/orchestrations", json={"mode": "continue"})
-    assert start.status_code == 200, start.text
-    deadline = monotonic() + 300
-    while True:
-        job = client.get(BASE + "/orchestrations/" + start.json()["job_id"]).json()
-        if job["status"] in {"completed", "failed", "conflicted", "interrupted"}:
-            break
-        assert monotonic() < deadline, job
-        sleep(0.1)
-    assert job["status"] == "completed", job
-    assert job["materialized"]
-    assert Counter(calls) == Counter({f"chapter_outline_{number}": 1 for number in range(4, 51)})
-    assert store.build_artifact("chapter_outline_1") == first
-    marker = store.build_graph_materialization()
-    candidate = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
-    store.confirm_candidate(candidate["candidate_id"])
-    before = tree(store)
+    for number in range(1, 4):
+        candidate = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+        confirmed = client.post(f"/file-projects/generic_webnovel/candidates/{candidate['candidate_id']}/confirm")
+        assert confirmed.status_code == 200, confirmed.text
+        assert store.state()["current_chapter"] == number
+        if number < 3:
+            assert calls == []
+    automatic = client.get(BASE + "/orchestrations/current").json()
+    assert automatic and automatic["job_id"]
+    completed = _wait_orchestration(client, "generic_webnovel", automatic["job_id"])
+    assert completed["status"] == "completed" and completed["materialized"], completed
+    assert calls == ["chapter_outline_4", "chapter_outline_5", "chapter_outline_6"]
     visible = client.get(BASE).json()
     assert visible["opening_execution_started"]
     assert visible["materialization_status"] == "in_use"
+    assert visible["opening_chapter_count"] == 6
     assert client.get(BASE + "/tasks/story_core").json()["editable"] is False
+    assert store.build_artifact("chapter_outline_1") == first
+    for _ in range(3):
+        candidate = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+        store.confirm_candidate(candidate["candidate_id"])
+    before = tree(store)
+    screen = client.get(screen_base + "/build").json()
     assert tree(store) == before
-    assert store.build_graph_materialization() == marker
-    assert client.post(BASE + "/opening/volume-detail", json={"expected_graph_revision": visible["graph_revision"]}).status_code == 409
+    manual = next(action for action in screen["actions"] if action["label"] == "补后续章纲")
+    started = client.post(screen_base + "/actions", json={"token": manual["token"]})
+    assert started.status_code == 200, started.text
+    job = client.get(BASE + "/orchestrations/current").json()
+    completed = _wait_orchestration(client, "generic_webnovel", job["job_id"])
+    assert completed["status"] == "completed" and completed["materialized"], completed
+    assert calls == [f"chapter_outline_{number}" for number in range(4, 9)]
+    assert store.state()["current_chapter"] == 6
+    assert store.build_artifact("chapter_outline_1") == first
+    assert store.build_graph_store().read_artifact("chapter_outline_9") is None
+
+
+@pytest.mark.parametrize("after_confirmation", [False, True])
+def test_resume_legacy_unfinished_volume_retains_human_work(tmp_path, monkeypatch, after_confirmation):
+    from packages.story_core.build_graph.store import BuildGraphStore
+    from packages.story_core.models import NovelProject
+    from packages.story_core.opening_build.definition import opening_graph
+    from tests.story_core.test_opening_prose import prepared_store, FakeEngine
+
+    store = prepared_store(tmp_path, last_chapter=10)
+    build_store = store.build_graph_store()
+    if after_confirmation:
+        for _ in range(3):
+            candidate = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+            store.confirm_candidate(candidate["candidate_id"])
+        runtime.extend_chapter_window(store, build_store.read_state().graph_revision)
+    # Reconstruct the previous format: ten graph slots, a three-chapter
+    # materialization and a human-completed fourth chapter waiting for release.
+    project = NovelProject.model_validate(store.project())
+    graph = opening_graph(project, chapter_count=10)
+    reserved = BuildGraphStore(tmp_path / "legacy-template").initialize(graph.definition)
+    old = build_store.read_state()
+    tasks = {**reserved.tasks, **old.tasks}
+    tasks["chapter_outline_4"] = replace(tasks["chapter_outline_4"], status="ready")
+    tasks["outline_execution_contract"] = replace(tasks["outline_execution_contract"], status="stale", validation_status="unknown")
+    state = replace(old, tasks=tasks, definition_fingerprint=graph.definition.definition_fingerprint)
+    config = runtime.settings(store)
+    config["chapter_count"] = 10
+    if after_confirmation:
+        config["pending_extension"]["end_chapter"] = 10
+    store.snapshot_store.replace_json_transaction({build_store.state_path: state.to_dict(), store.webnovel_dir / runtime.SETTINGS: config})
+    service = store.build_graph_service(graph.definition, validators=runtime.validators_for(store, project))
+    manual = opening_payloads()["chapter_outline_3"]
+    manual["chapter"].update(chapter_number=4, title="作者已经写好的第四章安排")
+    accepted = service.commit_candidate("chapter_outline_4", manual, source="human",
+                                        requested_writes=graph.spec("chapter_outline_4").task.owns).artifact
+    assert accepted
+    first_contract = store.snapshot_store.read_json(store.webnovel_dir / "opening_execution_contracts.json", {})
+    calls = []
+
+    def complete(_stage, request):
+        task_id = request.metadata["world_build_task"]
+        calls.append(task_id)
+        chapter = deepcopy(manual)
+        number = int(task_id.removeprefix("chapter_outline_"))
+        chapter["chapter"].update(chapter_number=number, title=f"后续线索{number}")
+        return SimpleNamespace(ok=True, text=json.dumps(chapter), provider="test", model="test", resolved_model="test")
+
+    monkeypatch.setattr(file_projects, "_store_for", lambda _: store)
+    monkeypatch.setattr(file_projects, "shuangwen_model_gateway", SimpleNamespace(complete_stage=complete))
+    client = TestClient(app)
+    start = client.post(BASE + "/orchestrations", json={"mode": "continue"})
+    assert start.status_code == 200, start.text
+    done = _wait_orchestration(client, "generic_webnovel", start.json()["job_id"])
+    assert done["status"] == "completed" and done["materialized"], done
+    assert calls == (["chapter_outline_5", "chapter_outline_6"] if after_confirmation else [])
+    assert runtime.settings(store)["chapter_count"] == (6 if after_confirmation else 4)
+    assert build_store.read_artifact("chapter_outline_4") == accepted
+    handoff = store.snapshot_store.read_json(store.webnovel_dir / "opening_execution_contracts.json", {})
+    assert handoff["outline_execution_contract"][:3] == first_contract["outline_execution_contract"]
+    candidate = store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]
+    assert candidate["chapter_number"] == (4 if after_confirmation else 1)
 
 
 def setup(tmp_path, monkeypatch):
     store = _store(tmp_path, plugin_id="generic_webnovel")
     monkeypatch.setattr(file_projects, "_store_for", lambda _: store)
     return store, TestClient(app)
+
+
+def test_resume_existing_unpublished_first_chapter_without_planning_chapters_two_or_three(tmp_path, monkeypatch):
+    from packages.story_core.models import NovelProject
+    from tests.story_core.test_opening_build import opening_store
+    from tests.story_core.test_opening_prose import FakeEngine
+
+    store, graph, service = opening_store(tmp_path, chapter_count=3)
+    project = NovelProject.model_validate(store.project())
+    payloads = opening_payloads()
+    for task_id in graph.definition.ordered_task_ids:
+        if task_id == "chapter_outline_2":
+            break
+        spec = graph.spec(task_id)
+        candidate = (runtime.settings(store)["author_input"] if task_id == "opening_input" else
+                     runtime.deterministic_candidate(store, task_id, project, graph) if spec.kind == "deterministic" else payloads[task_id])
+        assert service.commit_candidate(task_id, candidate, requested_writes=spec.task.owns).artifact
+    first = store.build_graph_store().read_artifact("chapter_outline_1")
+    assert first and store.build_graph_store().read_artifact("outline_execution_contract") is None
+    monkeypatch.setattr(file_projects, "_store_for", lambda _: store)
+    monkeypatch.setattr(file_projects, "shuangwen_model_gateway", SimpleNamespace(complete_stage=lambda *_: pytest.fail("unexpected model call")))
+    client = TestClient(app)
+    start = client.post(BASE + "/orchestrations", json={"mode": "continue"})
+    assert start.status_code == 200, start.text
+    finished = _wait_orchestration(client, "generic_webnovel", start.json()["job_id"])
+    assert finished["status"] == "completed" and finished["materialized"], finished
+    assert store.build_graph_store().read_artifact("chapter_outline_1") == first
+    assert [chapter["chapter_number"] for chapter in store.project_outline()["chapters"]] == [1]
+    assert store.generate_next_chapter(engine=FakeEngine(), persist=False)["candidate"]["chapter_number"] == 1
 
 
 def tree(store):
@@ -118,16 +278,17 @@ def test_continue_opening_one_call_per_model_and_reload_from_backend(tmp_path, m
     job = _wait_orchestration(client, "generic_webnovel", start.json()["job_id"])
     assert job["status"] == "completed", job
     assert job["materialized"]
-    assert set(calls) == set(payloads)
+    assert set(calls) == set(payloads) - {"chapter_outline_2", "chapter_outline_3"}
     assert all(count == 1 for count in Counter(calls).values())
     graph = client.get(BASE).json()
     assert graph["materialization_status"] == "current"
     assert graph["pipeline_stage"] == "environment_ready"
-    assert len(json.loads((store.webnovel_dir / "outline.json").read_text(encoding="utf-8"))["chapters"]) == 3
+    assert len(json.loads((store.webnovel_dir / "outline.json").read_text(encoding="utf-8"))["chapters"]) == 1
+    previous_calls = list(calls)
     again = client.post(BASE + "/orchestrations", json={"mode": "continue"})
     assert again.status_code == 200, again.text
     assert _wait_orchestration(client, "generic_webnovel", again.json()["job_id"])["status"] == "completed"
-    assert len(calls) == len(payloads)
+    assert calls == previous_calls
     marker = (store.webnovel_dir / "build_graph_materialization.json").read_bytes()
     original = store.build_artifact("story_core")
     monkeypatch.setattr(file_projects, "shuangwen_model_gateway", SimpleNamespace(
@@ -148,6 +309,46 @@ def test_continue_opening_one_call_per_model_and_reload_from_backend(tmp_path, m
     assert edited.json()["materialization_status"] == "outdated"
     assert store.build_graph_store().read_state().tasks["outline_execution_contract"].status == "stale"
     assert (store.webnovel_dir / "build_graph_materialization.json").read_bytes() == marker
+
+
+def test_product_labels_failed_node_and_retry_includes_validation_feedback(tmp_path, monkeypatch):
+    store, client = setup(tmp_path, monkeypatch)
+    payloads = opening_payloads()
+    invalid = deepcopy(payloads["character_seeds"])
+    invalid["character_seeds"][0]["relationship_notes"] = []
+    prompts = []
+
+    class Gateway:
+        def complete_stage(self, _stage, request):
+            task = request.metadata["world_build_task"]
+            payload = payloads[task]
+            if task == "character_seeds":
+                prompts.append(request.prompt)
+                if len(prompts) == 1:
+                    payload = invalid
+            return SimpleNamespace(ok=True, text=json.dumps(payload, ensure_ascii=False), provider="test", model="test")
+
+    monkeypatch.setattr(file_projects, "shuangwen_model_gateway", Gateway())
+    assert client.post(BASE + "/opening", json={}).status_code == 200
+    start = client.post(BASE + "/orchestrations", json={"mode": "continue"}).json()
+    failed = _wait_orchestration(client, "generic_webnovel", start["job_id"])
+    assert failed["failure_task_id"] == "character_seeds"
+    assert store.build_artifact("character_seeds") is None
+
+    product_base = "/file-projects/generic_webnovel/product"
+    view = client.get(product_base + "/build").json()
+    assert view["selected"]["title"] == "角色种子"
+    assert "具体关系" in view["selected"]["issues"][0]["message"]
+    assert any(node["status"]["label"] == "等待前置任务" for node in view["parts"])
+    retry = next(item for item in view["actions"] if item["label"] == "重试规划")
+    response = client.post(product_base + "/actions", json={"token": retry["token"]})
+    assert response.status_code == 200, response.text
+    assert "已开始" in response.json()["message"]
+    active = client.get(BASE + "/orchestrations/current").json()
+    end = _wait_orchestration(client, "generic_webnovel", active["job_id"])
+    assert end["status"] == "completed", end
+    assert "上次校验发现的问题" in prompts[1]
+    assert "具体关系" in prompts[1]
 
 
 def test_opening_source_change_during_provider_never_commits_candidate(tmp_path, monkeypatch):
